@@ -1,12 +1,19 @@
 import { useState, useEffect, useRef, useCallback, useMemo, Component } from 'react';
 import { supabase, signIn, signOut, getProfiles, createOvertime, updateOvertime, createLeave, updateLeave, subscribeToChanges } from './lib/supabase';
+import Aylik, { IsDuzelt, isSatiri } from './Aylik.jsx';
+import Bakim, { CihazFormlari, PlanDuzenle, bakimGunu } from './Bakim.jsx';
+import Yuk, { YukKarti } from './Yuk.jsx';
+import Arsiv from './Arsiv.jsx';
 
 // Safe array extractor - handles {data:[...]} objects AND raw arrays
 const toArr=(v)=>{if(Array.isArray(v))return v;if(v&&typeof v==='object'&&Array.isArray(v.data))return v.data;return[];};
 // === Önbellek (stale-while-revalidate): açılışta anında veri, arkada tazeleme ===
 const CACHE_KEY='ibb_cache_v1';
-const APP_VERSION='5.47';
+const APP_VERSION='5.48';
 // v5.46: kapanış açıklaması anlamlı mı — sunucudaki tg_not_gecerli ile aynı kural ("yapıldı", "tamam" gibi boş sözler sayılmaz)
+// v5.48: kayıtlı süre güvenilir mi? Al-bitir art arda, çok uzun ya da toplu kapanışta süre sorulur (sunucudaki is_suresi ile aynı fikir)
+const sureSorulur=(j,isler,ben)=>{if(!j.claimed_at)return true;const g=(Date.now()-new Date(j.claimed_at).getTime())/60000-(Number(j.bekle_dk)||0);if(g<5||g>240)return true;return isler.some(x=>x.id!==j.id&&x.status==="done"&&(x.claimed_by||x.completed_by)===(j.claimed_by||ben)&&x.completed_at&&Date.now()-new Date(x.completed_at).getTime()<150000);};
+const SURE_CIP=[[5,"5 dk"],[10,"10 dk"],[20,"20 dk"],[30,"30 dk"],[60,"1 saat"],[120,"2 saat"],[180,"3 saat"],[240,"4 saat"],[480,"Tüm gün"]];
 const kapNotGecerli=s=>{const t=String(s||"").trim();if([...t].length<6)return false;
   return !/^(iş |işlem |arıza |sorun |problem )?(yapıldı|yapılmıştır|bitti|bitmiştir|bitirildi|tamam|tamamdır|tamamlandı|tamamlanmıştır|halledildi|halloldu|hallettim|hallettik|oldu|olmuştur|ok|okey|çözüldü|giderildi|giderilmiştir|kapatıldı|kapandı|telegram'dan kapatıldı)[ .!]*$/.test(t.toLocaleLowerCase("tr-TR"));};
 // v5.43: iPhone Safari / Android Chrome adres çubuğu: 100vh ekranı taşırır → destekleniyorsa dvh
@@ -203,9 +210,7 @@ function trNorm(s){return String(s||"").replace(/İ/g,"i").replace(/I/g,"i").rep
 function perStr(d){return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0");}
 function curPer(){return perStr(new Date());}
 function fPer(p){const s=String(p||"").split("-");const mi=Number(s[1])-1;return (MONTHS[mi]||"?")+" "+s[0];}
-function fPerShort(p){const s=String(p||"").split("-");const mi=Number(s[1])-1;return (MONTHS[mi]||"?").slice(0,3)+"\n"+String(s[0]).slice(2);}
 function perAdd(p,n){const s=String(p).split("-");const d=new Date(Number(s[0]),Number(s[1])-1+n,1);return perStr(d);}
-const MT_ST={planned:["Planlı","#475467"],in_progress:["Devam ediyor","#B54708"],done:["Tamamlandı","#067647"],skipped:["Atlandı","#667085"]};
 const YEARLY_OT_LIMIT=270; // Yıllık yasal mesai sınırı (saat)
 function daysInMonth(y,m){return new Date(y,m+1,0).getDate();}
 function firstDay(y,m){const d=new Date(y,m,1).getDay();return d===0?6:d-1;}
@@ -510,6 +515,7 @@ function AppInner(){
   const[deptTab,setDeptTab]=useState("mekanik");
   const[sumDept,setSumDept]=useState("mekanik");
   const[toast,setToast]=useState(null);
+  const[modDuz,setModDuz]=useState(null),[zorTik,setZorTik]=useState(0); // v5.48: iş düzeltme ekranı, puan değişince aylık liste tazelenir
   const[submitting,setSubmitting]=useState(false);
   const[otForm,setOtForm]=useState({date:"",startTime:"17:00",endTime:"",otType:"evening",desc:""});
   const[otErrors,setOtErrors]=useState([]);
@@ -553,7 +559,7 @@ function AppInner(){
   const[showServiceDatePicker,setShowServiceDatePicker]=useState(false);
   const[inlineSvcIdx,setInlineSvcIdx]=useState(-1);
   const[showInlineSvcDatePicker,setShowInlineSvcDatePicker]=useState(false);
-  const[faultTab,setFaultTab]=useState("active");
+  const[faultTabSec,setFaultTab]=useState("jobs"),[pjAc,setPjAc]=useState(false); // v5.48: "İşler" günlük iş listesiyle açılır; iş açma formu kapalı durur
   const[shifts,setShifts]=useState([]);
   const[calTab,setCalTab]=useState("leave");
   const[shScope,setShScope]=useState("me");
@@ -651,7 +657,8 @@ function AppInner(){
   // Bakim Takip
   const[maintPlans,setMaintPlans]=useState([]);
   const[maintLogs,setMaintLogs]=useState([]);
-  const[mtView,setMtView]=useState("month"); // month | overdue | calendar
+  const[mtView,setMtView]=useState("month"); // month | next | overdue | calendar
+  const[modForm,setModForm]=useState(null),[bakimTik,setBakimTik]=useState(0); // v5.48: {plan,donem} cihaz formları
   const[mtAct,setMtAct]=useState(null); // {plan,period,mode:"done"|"skip"}
   const[mtForm,setMtForm]=useState({done_date:"",done_by:"",company:"",notes:""});
   const[showMtDP,setShowMtDP]=useState(false);
@@ -881,6 +888,7 @@ function AppInner(){
   const isViewer=profile?.user_role==="viewer";
   const isPerso=profile?.user_role==="personnel";
   const isAmir=profile?.user_role==="amir";
+  const faultTab=isAmir&&faultTabSec!=="asansor"?"active":faultTabSec;
   useEffect(()=>{if(isAmir&&page!=="faults")setPage("faults");},[isAmir,page]);
   const canSeeBothDepts=isAdmin||isViewer; // sef kendi departmanina kilitli; sadece admin/izleyici iki departmani gorur
   const deptOf=(pid)=>profiles.find(p=>p.id===pid)?.department||"mekanik";
@@ -1072,7 +1080,6 @@ function AppInner(){
       await fetchMaintLogs();setSubmitting(false);return true;
     }catch(e){setToast("Hata: "+(e?.message||""));setSubmitting(false);return false;}
   }
-  async function mtStart(plan,period){if(await mtUpsert(plan,period,{status:"in_progress"}))setToast("▶ Bakım başlatıldı");}
   function mtOpenDone(plan,period){
     const lg=maintLogs.find(l=>l.plan_id===plan.id&&l.building_id===selBuilding&&l.period===period);
     const keepNote=lg&&lg.status!=="skipped"?(lg.notes||""):"";
@@ -1095,22 +1102,10 @@ function AppInner(){
     const r=window.prompt("Bu bakım neden atlanıyor? (zorunlu, min 5 karakter)");
     if(r===null)return;
     if(String(r).trim().length<5){setToast("⚠ Sebep en az 5 karakter olmalı");return;}
-    if(await mtUpsert(plan,period,{status:"skipped",notes:String(r).trim(),done_date:null,done_by:null,company:null}))setToast("⏭ Atlandı");
-  }
-  async function savePlan(){
-    if(!modEditPlan)return;
-    setSubmitting(true);
-    try{
-      const dc=modEditPlan.device_count===""||modEditPlan.device_count===null?null:Number(modEditPlan.device_count);
-      const{error}=await supabase.from("maintenance_plans").update({
-        device_count:Number.isFinite(dc)?dc:null,
-        notes:String(modEditPlan.notes||"").trim()||null,
-        active:modEditPlan.active!==false
-      }).eq("id",modEditPlan.id);
-      if(error)throw error;
-      await fetchMaintPlans();setModEditPlan(null);setToast("Kaydedildi");
-    }catch(e){setToast("Hata: "+(e?.message||""));}
-    setSubmitting(false);
+    if(await mtUpsert(plan,period,{status:"skipped",notes:String(r).trim(),done_date:null,done_by:null,company:null})){
+      const j=pendingJobs.find(x=>x.bakim_plan===plan.id&&x.bakim_donem===period&&x.status==="open"&&!x.deleted_at);
+      if(j){try{await supabase.rpc("job_delete",{p_id:j.id,p_reason:"Bakım atlandı: "+String(r).trim()});await fetchPendingJobs();}catch(e){}}
+      setToast("⏭ Atlandı"+(j?", iş emri de kaldırıldı":""));}
   }
   async function addPlan(){
     const nm=String(nPlan.system_name||"").trim();
@@ -1119,15 +1114,15 @@ function AppInner(){
     setSubmitting(true);
     try{
       const dc=nPlan.device_count===""?null:Number(nPlan.device_count);
-      const{error}=await supabase.from("maintenance_plans").insert({
+      const{data:yeniPlan,error}=await supabase.from("maintenance_plans").insert({
         system_name:nm,discipline:nPlan.discipline,provider:nPlan.provider,
         yearly_count:nPlan.months.length,device_count:Number.isFinite(dc)?dc:null,
         months:nPlan.months.slice().sort(),notes:String(nPlan.notes||"").trim()||null,active:true
-      });
+      }).select().single();
       if(error)throw error;
-      await fetchMaintPlans();setModNewPlan(false);
+      await fetchMaintPlans();setModNewPlan(false);if(yeniPlan)setModEditPlan(yeniPlan); // gün ve cihaz listesi hemen girilsin
       setNPlan({system_name:"",discipline:"mekanik",provider:"own",device_count:"",months:[],notes:""});
-      setToast("✓ Plan eklendi");
+      setToast("✓ Plan eklendi, şimdi günü ve cihazları gir");
     }catch(e){setToast("Hata: "+(e?.message||""));}
     setSubmitting(false);
   }
@@ -1305,7 +1300,7 @@ function AppInner(){
         assign_mode:asgs.length>0?"manual":(pjForm.mode==="team"?"team":"auto"),source:pjForm.src==="paste"?"paste":"app",
         requester:(pjForm.req||"").trim()||null}).select().single();
       if(error)throw error;
-      setPjForm(PJ_BOS);await fetchPendingJobs();
+      setPjForm(PJ_BOS);setPjAc(false);await fetchPendingJobs();
       setPjTab(data?.shift==="night"?"night":"day");
       setToast(`${pri==="acil"?"🔴 Acil iş emri":"🟡 İş emri"} açıldı${asgs.length>1?` (${asgs.length} kişi)`:""}${data?.assign_mode==="auto"&&data?.assigned_to?` — 🤖 ${getU(data.assigned_to)?.full_name||""} atandı`:data?.assign_mode==="team"&&asgs.length===0&&pjForm.mode!=="team"?" — vardiyada uygun kimse yok, ekip işi oldu":""} · son: ${fDue(data?.due_at)}`);
     }catch(e){setToast("Hata: "+(e?.message||""));}
@@ -1320,7 +1315,7 @@ function AppInner(){
   }
   function completePendingJob(j){
     if(j.is_tipi==="stok_sayim"){setPage("depo");setDepoTab("sayim");setToast("📦 Sayımı buradan gir — kaydedince iş kendiliğinden kapanır");return;}
-    setModDone({j,note:"",fotolar:[],secim:{},oneri:null,ara:""});
+    setModDone({j,note:"",fotolar:[],secim:{},oneri:null,ara:"",sure:null,sureSor:sureSorulur(j,pendingJobs,profile?.id),fotosuz:null});
     kapKuralYukle();
     (async()=>{try{const{data}=await supabase.rpc("app_kapanis_onerileri",{p_job:j.id});
       const sec={};(data?.secili||[]).forEach(x=>{sec[x.id]=x.sarf?{sarf:true}:{adet:Math.max(1,Number(x.adet)||1)};});
@@ -1338,11 +1333,11 @@ function AppInner(){
       e=>setModDone(m=>m?{...m,fotolar:m.fotolar.map(x=>x.id===y.id?{...x,durum:"hata",hata:e?.message||"Yüklenemedi"}:x)}:m));});
   }
   // v5.39: bitiş fotoğrafı (küçültülür; çözülemeyen biçimde dosya olduğu gibi yüklenir)
-  async function uploadJobPhoto(file,jobId){
+  async function uploadJobPhoto(file,jobId,maks=1400){
     let body=file,url;
     try{url=URL.createObjectURL(file);
       const img=await new Promise((res,rej)=>{const i=new Image();i.onload=()=>res(i);i.onerror=()=>rej(new Error("decode"));i.src=url;setTimeout(()=>rej(new Error("timeout")),9000);});
-      const iw=img.naturalWidth||img.width||1,ih=img.naturalHeight||img.height||1,sc=Math.min(1,1400/Math.max(iw,ih));
+      const iw=img.naturalWidth||img.width||1,ih=img.naturalHeight||img.height||1,sc=Math.min(1,maks/Math.max(iw,ih));
       const cv=document.createElement("canvas");cv.width=Math.max(1,Math.round(iw*sc));cv.height=Math.max(1,Math.round(ih*sc));
       cv.getContext("2d").drawImage(img,0,0,cv.width,cv.height);
       const blob=await new Promise(r=>cv.toBlob(r,"image/jpeg",0.75));
@@ -1358,7 +1353,8 @@ function AppInner(){
     const md=modDone;if(!md?.j)return;const j=md.j;
     if(md.fotolar.some(f=>f.durum==="yukleniyor")){setToast("📷 Fotoğraf yükleniyor, birkaç saniye…");return;}
     const urls=md.fotolar.filter(f=>f.durum==="tamam"&&f.url).map(f=>f.url);
-    if(urls.length===0){setToast("📷 En az 1 fotoğraf çek");return;}
+    const fotosuz=urls.length===0&&(isAdmin||isChef)&&String(md.fotosuz||"").trim().length>=5; // v5.48: eski işe uydurma fotoğraf konmasın
+    if(urls.length===0&&!fotosuz){setToast("📷 En az 1 fotoğraf çek");return;}
     if(!(isAdmin||isChef)){ // v5.46: rapor şartı (2 fotoğraf + açıklama) — sunucu da aynısını denetler; arıza fotoğrafı sayılır
       const gerek=Math.max(1,Math.max(1,kapKural.foto)-(/^https:\/\//.test(j.request_photo||"")?1:0));
       if(urls.length<gerek){setToast(`📷 ${gerek-urls.length} fotoğraf daha çek — rapora işin önceki ve bitmiş hali giriyor`);return;}
@@ -1367,7 +1363,8 @@ function AppInner(){
     const malz=Object.entries(md.secim||{}).filter(([,v])=>v&&(v.sarf||Number(v.adet)>0)).map(([id,v])=>v.sarf?{id}:{id,adet:Number(v.adet)||1});
     setSubmitting(true);
     try{
-      const{data,error}=await supabase.rpc("app_kapat",{p_job:j.id,p_fotolar:urls,p_malzeme:malz,p_not:(md.note||"").trim()});
+      const p_sure=md.sureSor&&md.sure?md.sure:null,p_not=(md.note||"").trim();
+      const{data,error}=fotosuz?await supabase.rpc("app_kapat_fotosuz",{p_job:j.id,p_malzeme:malz,p_not,p_sure,p_neden:md.fotosuz.trim()}):await supabase.rpc("app_kapat_sure",{p_job:j.id,p_fotolar:urls,p_malzeme:malz,p_not,p_sure});
       if(error)throw error;
       if(!data?.ok){setToast("⚠ "+(data?.hata||"Kapatılamadı"));}
       else{
@@ -1621,7 +1618,7 @@ function AppInner(){
     try{const{data,error}=await supabase.rpc("job_zorluk_ata",{p_job:m.j.id,p_zorluk:m.z,p_tip:m.tip||null,p_puan:pz});
       if(error)throw error;if(!data?.ok)throw new Error(data?.hata||"Kaydedilemedi");
       zorYerel(m.j.id,m.z,m.tip||(m.z===m.j.zorluk?m.j.is_tipi:null),pz);
-      setModZorluk(null);setToast(`⚙️ ${ZR[m.z].ad} · ${data.puan??jPuan({zorluk:m.z,puan_ozel:pz})} puan — kaydedildi`);
+      setZorTik(t=>t+1);setModZorluk(null);setToast(`⚙️ ${ZR[m.z].ad} · ${data.puan??jPuan({zorluk:m.z,puan_ozel:pz})} puan — kaydedildi`);
     }catch(e){setToast("Hata: "+(e?.message||""));}
     setSubmitting(false);
   }
@@ -2102,12 +2099,16 @@ function AppInner(){
   // v5.43: zorluk: şef/yönetici (kendi binası) değiştirir; onay bekleyen = son 14 gün, şef onaylamamış
   const canZor=j=>isAdmin||((isChef||isJobMgr)&&(!profile?.building_id||j?.building_id===profile.building_id));
   const zorBek=useMemo(()=>{if(!canJobAct)return[];const bid=selBuilding||profile?.building_id;const sinir=Date.now()-14*864e5;const dp=profile?.department||"mekanik";
-    return pendingJobs.filter(j=>!j.deleted_at&&j.status!=="not_done"&&j.zorluk_kaynak!=="sef"&&(!bid||j.building_id===bid)&&(canSeeBothDepts||(j.department||"mekanik")===dp)&&new Date(j.completed_at||j.created_at).getTime()>=sinir)
+    return pendingJobs.filter(j=>!j.deleted_at&&j.status!=="not_done"&&j.zorluk_kaynak!=="sef"&&j.zorluk_kaynak!=="ai"&&(!bid||j.building_id===bid)&&(canSeeBothDepts||(j.department||"mekanik")===dp)&&new Date(j.completed_at||j.created_at).getTime()>=sinir)
       .sort((a,b)=>((a.status==="done"?0:1)-(b.status==="done"?0:1))||(new Date(b.completed_at||b.created_at)-new Date(a.completed_at||a.created_at)));
   },[canJobAct,selBuilding,profile,pendingJobs,canSeeBothDepts]);
   const zChip=(j)=>{const r=ZR[j?.zorluk];if(!r)return null;const ed=canZor(j);
     return(<span role={ed?"button":undefined} aria-label={ed?"Zorluğu değiştir":undefined} onClick={ed?(e)=>{e.stopPropagation();openZor(j);}:undefined}
-      style={{...S.tag(r.bg,r.c),cursor:ed?"pointer":"default",padding:ed?"5px 10px":"3px 8px"}}>⚙️ {r.ad} · {jPuan(j)}p{ed&&j.zorluk_kaynak!=="sef"?" ?":""}</span>);};
+      style={{...S.tag(r.bg,r.c),cursor:ed?"pointer":"default",padding:ed?"5px 10px":"3px 8px"}}>⚙️ {r.ad} · {jPuan(j)}p{ed&&j.zorluk_kaynak!=="sef"&&j.zorluk_kaynak!=="ai"?" ?":""}</span>);};
+  // v5.48: aylık işler sayfası ve iş düzeltme ekranı (Aylik.jsx) için ortak araçlar
+  const aylikT={C,S,supabase,bildir:setToast,uploadFoto:uploadJobPhoto,bina:selBuilding||profile?.building_id,ZR,
+    zorAc:is=>openZor(pendingJobs.find(x=>x.id===is.id)||{id:is.id,is_no:is.is_no,title:is.baslik,zorluk:is.z,is_tipi:null,puan_ozel:is.z===5?is.puan:null,zorluk_kaynak:is.neden?"ai":"oto",zorluk_neden:is.neden})};
+  const yukTik=useMemo(()=>pendingJobs.map(j=>`${j.id}${j.status}${j.claimed_by||""}${j.bekle_bas?1:0}`).join("|"),[pendingJobs]); // iş durumu değişince iş yükü tazelenir
   useEffect(()=>{if(session&&canJobAct)fetchPushIds();},[session,canJobAct,fetchPushIds]);
   // v5.40: Telegram
   const fetchTg=useCallback(async()=>{try{const{data,error}=await supabase.rpc('tg_durum',{p_bina:selBuilding||null});if(!error&&data&&data.ok)setTgDurum(data);}catch(e){}},[selBuilding]);
@@ -2159,19 +2160,12 @@ function AppInner(){
   // Bu ay vadesi gelen plan-ay ciftleri
   const mtThisMonth=useMemo(()=>{const cp=curPer();
     return bMaintPlans.filter(p=>(Array.isArray(p.months)?p.months:[]).includes(cp)).map(p=>({plan:p,period:cp}));},[bMaintPlans]);
-  // Gecikmis: gecmis ay + henuz kapanmamis (done/skipped disi)
-  const mtOverdue=useMemo(()=>{const cp=curPer();const out=[];
-    bMaintPlans.forEach(p=>{(Array.isArray(p.months)?p.months:[]).forEach(m=>{
-      if(m<cp){const st=mtStatusOf(p.id,m);if(st!=="done"&&st!=="skipped")out.push({plan:p,period:m});}
-    });});
-    return out.sort((a,b)=>a.period.localeCompare(b.period));},[bMaintPlans,mtStatusOf]);
-  const mtOpenThisMonth=useMemo(()=>mtThisMonth.filter(x=>{const st=mtStatusOf(x.plan.id,x.period);return st!=="done"&&st!=="skipped";}),[mtThisMonth,mtStatusOf]);
-  // Takvim penceresi: en erken plan ayindan itibaren 12 ay
-  const mtMonths=useMemo(()=>{const all=[];bMaintPlans.forEach(p=>(Array.isArray(p.months)?p.months:[]).forEach(m=>all.push(m)));
-    if(all.length===0)return[];all.sort();const cp=curPer();const last=all[all.length-1];
-    let m=all[0]<cp?all[0]:cp;const out=[];
-    while(out.length<36){out.push(m);if(out.length>=12&&m>=last)break;m=perAdd(m,1);}
-    return out;},[bMaintPlans]);
+  // Geciken: geçmiş ay ya da bu ay günü geçmiş, kapanmamış bakım
+  const mtOverdue=useMemo(()=>{const cp=curPer(),bg=todayStr(),out=[];
+    bMaintPlans.forEach(p=>{(Array.isArray(p.months)?p.months:[]).forEach(m=>{if(m>cp)return;const lg=mtLogOf(p.id,m),st=lg?.status||"planned";if(st==="done"||st==="skipped")return;
+      const g=lg?.gun||bakimGunu(p.gun,m,isWorkday);if(m<cp||(g&&g<bg))out.push({plan:p,period:m});});});
+    return out.sort((a,b)=>a.period.localeCompare(b.period));},[bMaintPlans,mtLogOf]);
+  const mtOpenThisMonth=useMemo(()=>mtThisMonth.filter(x=>{const st=mtStatusOf(x.plan.id,x.period);return st!=="done"&&st!=="skipped"&&!mtOverdue.some(o=>o.plan.id===x.plan.id&&o.period===x.period);}),[mtThisMonth,mtStatusOf,mtOverdue]);
   const canMtAct=useCallback((plan)=>isAdmin||(isChef&&(profile?.department||"mekanik")===(plan?.discipline||"mekanik")),[isAdmin,isChef,profile]);
   // ═══ Gunduz/Gece is devri turetilmis veriler ═══
   const pjToday=todayStr();
@@ -2288,7 +2282,7 @@ function AppInner(){
       if(geriYut.current>0){geriYut.current--;setGeriTik(t=>t+1);return;}
       try{const els=[...document.querySelectorAll("[data-geri]")];
         if(els.length){let ust=els[0],uz=-1;els.forEach(el=>{const z=Number(window.getComputedStyle(el).zIndex)||0;if(z>=uz){uz=z;ust=el;}});ust.click();}
-        else if(page!==anaSayfa)setPage(page==="otpay"?"otadj":page==="otadj"?"admin":anaSayfa);
+        else if(page!==anaSayfa)setPage(page==="otpay"?"otadj":page==="otadj"?"admin":page==="arsiv"?"aylik":anaSayfa);
       }catch(e){}
       setGeriTik(t=>t+1);
     };
@@ -2552,7 +2546,9 @@ function AppInner(){
         <div style={{display:"flex",gap:8,marginTop:10,flexWrap:"wrap"}}>
           {canClaim&&<button style={{...S.btnS(j.priority==="acil"?C.red:C.accent,"#fff"),flex:"1 1 170px",padding:"10px 12px"}} disabled={submitting} onClick={()=>claimJob(j)}>👷 Üstlendim, gidiyorum</button>}
           {mine&&!isAmir&&j.claimed_by&&!j.arrived_at&&<button style={{...S.btnS(C.teal,"#fff"),flex:"1 1 150px",padding:"10px 12px"}} disabled={submitting} onClick={()=>arriveJob(j)}>📍 Vardım, başladım</button>}
+          {j.bakim_plan&&!isAmir&&maintPlans.some(p=>p.id===j.bakim_plan)&&<button style={{...S.btnS(C.accentD,C.accent),flex:"1 1 130px",padding:"10px 12px"}} onClick={()=>setModForm({plan:maintPlans.find(p=>p.id===j.bakim_plan),donem:j.bakim_donem})}>📋 Cihaz formları</button>}
           {canJobAct&&<button style={{...S.btnS(C.bg,C.text),flex:"1 1 70px"}} disabled={submitting} onClick={()=>{setAsgSel([j.assigned_to,...(Array.isArray(j.team)?j.team:[])].filter(Boolean));setModAssign(j);}}>👤 Ata</button>}
+          {canJobAct&&j.is_tipi!=="stok_sayim"&&<button style={{...S.btnS(C.bg,C.text),flex:"1 1 80px"}} disabled={submitting} onClick={()=>setModDuz(isSatiri(j))}>✏️ Düzelt</button>}
           {!isNight&&canJobAct&&<button style={{...S.btnS(C.blueD,C.blue),flex:"1 1 120px"}} disabled={submitting} onClick={()=>pjOpenNightPick(j)}>🌙 Geceye Devret</button>}
           {j.bekle_bas&&(mine||canJobAct)&&!isAmir&&<button style={{...S.btnS(C.orange,"#fff"),flex:"1 1 150px",padding:"10px 12px"}} disabled={submitting} onClick={()=>devamEt(j)}>▶️ Devam ediyorum</button>}
           {canClose&&<button style={{...S.btnS(C.greenD,C.green),flex:"1 1 100px"}} disabled={submitting} onClick={()=>completePendingJob(j)}>{j.is_tipi==="stok_sayim"?"📦 Sayımı yap":"✅ Yapıldı"}</button>}
@@ -2564,7 +2560,7 @@ function AppInner(){
       </div>);
     };
     return(<div>
-      {canReview&&revDueAll.length>0&&(()=>{
+      {faultTab==="active"&&canReview&&revDueAll.length>0&&(()=>{
         return(<div style={{...S.lawBox,marginBottom:14,borderColor:`${C.purple}66`,background:"rgba(105,65,198,0.06)"}}>
           <div style={{fontSize:14,fontWeight:800,color:C.purple}}>📋 Bu hafta değerlendirilecek: {revDueAll.length} arıza</div>
           <div style={{fontSize:11,color:C.dim,marginTop:3,marginBottom:10}}>
@@ -2602,15 +2598,115 @@ function AppInner(){
           </div>}
         </div>);
       })()}
-      <div style={S.sec}><span>🔧</span> Arızalı Envanter</div>
+      <div style={S.sec}><span>{{jobs:"📋",bakim:"🛠",asansor:"🛗"}[faultTab]||"🔧"}</span> {{jobs:"İş emirleri",bakim:"Bakım",asansor:"Asansör",resolved:"Çözülen arızalar"}[faultTab]||"Arızalı envanter"}</div>
       <div style={{display:"flex",flexWrap:"wrap",gap:8,marginBottom:12}}>
-        <button style={{flex:"1 1 84px",minWidth:84,padding:"10px 6px",borderRadius:10,border:`2px solid ${faultTab==="active"?C.red:C.border}`,background:faultTab==="active"?C.redD:"transparent",color:faultTab==="active"?C.red:C.muted,fontWeight:700,fontSize:12,cursor:"pointer"}} onClick={()=>setFaultTab("active")}>🔴 Aktif ({activeFaults.length})</button>
-        {canSeeResolved&&<button style={{flex:"1 1 84px",minWidth:84,padding:"10px 6px",borderRadius:10,border:`2px solid ${faultTab==="resolved"?C.green:C.border}`,background:faultTab==="resolved"?C.greenD:"transparent",color:faultTab==="resolved"?C.green:C.muted,fontWeight:700,fontSize:12,cursor:"pointer"}} onClick={()=>setFaultTab("resolved")}>✅ Çözülen ({resolvedFaults.length})</button>}
         {!isAmir&&<button style={{flex:"1 1 84px",minWidth:84,padding:"10px 6px",borderRadius:10,border:`2px solid ${faultTab==="jobs"?(pjOverdue.length>0?C.red:C.orange):C.border}`,background:faultTab==="jobs"?(pjOverdue.length>0?C.redD:C.orangeD):"transparent",color:faultTab==="jobs"?(pjOverdue.length>0?C.red:C.orange):C.muted,fontWeight:700,fontSize:12,cursor:"pointer"}} onClick={()=>setFaultTab("jobs")}>📋 İş Emri ({openJobs.length}){pjOverdue.length>0?" ⏰":""}</button>}
         {!isAmir&&<button style={{flex:"1 1 84px",minWidth:84,padding:"10px 6px",borderRadius:10,border:`2px solid ${faultTab==="bakim"?(mtOverdue.length>0?C.red:C.teal):C.border}`,background:faultTab==="bakim"?(mtOverdue.length>0?C.redD:C.tealD):"transparent",color:faultTab==="bakim"?(mtOverdue.length>0?C.red:C.teal):C.muted,fontWeight:700,fontSize:12,cursor:"pointer"}} onClick={()=>setFaultTab("bakim")}>🛠 Bakım{mtOverdue.length>0?` ${mtOverdue.length}`:(mtOpenThisMonth.length>0?` ${mtOpenThisMonth.length}`:"")}</button>}
-        <button style={{flex:"1 1 84px",minWidth:84,padding:"10px 6px",borderRadius:10,border:`2px solid ${faultTab==="asansor"?(evOpen.length>0?C.red:C.blue):C.border}`,background:faultTab==="asansor"?(evOpen.length>0?C.redD:C.blueD):"transparent",color:faultTab==="asansor"?(evOpen.length>0?C.red:C.blue):C.muted,fontWeight:700,fontSize:12,cursor:"pointer"}} onClick={()=>setFaultTab("asansor")}>🛗{evOpen.length>0?` ${evOpen.length}`:""}</button>
+        <button style={{flex:"1 1 84px",minWidth:84,padding:"10px 6px",borderRadius:10,border:`2px solid ${faultTab==="active"?C.red:C.border}`,background:faultTab==="active"?C.redD:"transparent",color:faultTab==="active"?C.red:C.muted,fontWeight:700,fontSize:12,cursor:"pointer"}} onClick={()=>setFaultTab("active")}>🔴 {isAmir?"Aktif":"Arıza"} ({activeFaults.length}){canReview&&revDueAll.length>0?" 📋":""}</button>
+        {canSeeResolved&&<button style={{flex:"1 1 84px",minWidth:84,padding:"10px 6px",borderRadius:10,border:`2px solid ${faultTab==="resolved"?C.green:C.border}`,background:faultTab==="resolved"?C.greenD:"transparent",color:faultTab==="resolved"?C.green:C.muted,fontWeight:700,fontSize:12,cursor:"pointer"}} onClick={()=>setFaultTab("resolved")}>✅ Çözülen ({resolvedFaults.length})</button>}
+        <button style={{flex:"1 1 84px",minWidth:84,padding:"10px 6px",borderRadius:10,border:`2px solid ${faultTab==="asansor"?(evOpen.length>0?C.red:C.blue):C.border}`,background:faultTab==="asansor"?(evOpen.length>0?C.redD:C.blueD):"transparent",color:faultTab==="asansor"?(evOpen.length>0?C.red:C.blue):C.muted,fontWeight:700,fontSize:12,cursor:"pointer"}} onClick={()=>setFaultTab("asansor")}>🛗 Asansör{evOpen.length>0?` ${evOpen.length}`:""}</button>
       </div>
       {faultTab==="jobs"&&(<div>
+        {canJobAct&&!(pjAc||pjForm.src==="paste")&&<div style={{display:"flex",gap:8,marginBottom:12}}>
+          <button style={{...S.btnS(C.accent,"#fff"),flex:"1 1 150px",minHeight:46,fontSize:14}} onClick={()=>setPjAc(true)}>＋ İş emri aç</button>
+          {zorBek.length>0&&<button style={{...S.btnS(C.orangeD,C.orange),flex:"1 1 120px",minHeight:46}} onClick={()=>setZorOnay(true)}>⚙️ Zorluk onayı ({zorBek.length})</button>}
+        </div>}
+        {canJobAct&&(pjAc||pjForm.src==="paste")&&(()=>{
+          const pri=pjForm.pri==="acil"?"acil":"normal";const prev=jobDuePreview(pri);
+          const gece=pri==="acil"&&prev.getHours()===8;
+          const dept=isAdmin?(pjForm.dept||profile?.department||"mekanik"):(profile?.department||"mekanik");
+          const crew=(gece?nightCrew:dayCrew).filter(u=>(u.department||"mekanik")===dept);
+          const oto=(pjForm.asgs||[]).length===0&&pjForm.mode!=="team";
+          const aday=oto?otoAday(crew,gece):null;
+          const chip=on=>({padding:"6px 10px",borderRadius:14,border:`1px solid ${on?C.accent:C.border}`,background:on?C.accentD:"transparent",color:on?C.accent:C.muted,fontSize:11,fontWeight:600,cursor:"pointer",WebkitAppearance:"none"});
+          return(<div style={S.crd}>
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,marginBottom:8}}>
+              <div style={{fontSize:13,fontWeight:700,flex:1}}>➕ İş Emri Aç</div>
+              <button style={{...S.btnS(C.greenD,C.green),minHeight:32,padding:"6px 10px",fontSize:12}} disabled={submitting} onClick={openPaste}>📋 WhatsApp'tan yapıştır</button>
+              <button aria-label="Formu kapat" style={{...S.btnS(C.bg,C.muted),minHeight:32,padding:"6px 10px",fontSize:12}} onClick={()=>{setPjForm(PJ_BOS);setPjAc(false);}}>✕</button>
+            </div>
+            {pjForm.src==="paste"&&<div style={{display:"flex",justifyContent:"space-between",alignItems:"center",fontSize:11,color:C.green,background:C.greenD,borderRadius:8,padding:"6px 9px",marginBottom:8}}>
+              <span>📲 WhatsApp'tan{pjForm.req?` · talep eden: ${pjForm.req}`:""}</span>
+              <button style={{background:"none",border:"none",color:C.muted,fontSize:14,cursor:"pointer"}} onClick={()=>setPjForm({...pjForm,src:"app",req:""})}>✕</button></div>}
+            <div style={{display:"flex",gap:6,marginBottom:10}}>
+              {[["acil","🔴 Acil",C.red],["normal","🟡 Normal",C.orange]].map(([k,l,cl])=>(
+                <button key={k} onClick={()=>setPjForm({...pjForm,pri:k,asgs:[]})} style={{flex:1,padding:"10px 6px",borderRadius:10,border:`2px solid ${pri===k?cl:C.border}`,background:pri===k?cl+"22":"transparent",color:pri===k?cl:C.muted,cursor:"pointer",WebkitAppearance:"none"}}>
+                  <div style={{fontSize:13,fontWeight:800}}>{l}</div>
+                  <div style={{fontSize:10,marginTop:2}}>{k==="acil"?"aynı gün":"5 iş günü"} · son: {fDue(jobDuePreview(k))}</div>
+                </button>))}
+            </div>
+            {gece&&<div style={{fontSize:11,color:C.blue,marginBottom:8}}>🌙 Mesai bitimine 2 saatten az kaldı ya da mesai dışı — iş gece vardiyasına düşer, son: {fDue(prev)}</div>}
+            <input style={S.inp} placeholder="İş başlığı (örn: 3. kat klima su akıtıyor)" value={pjForm.title} onChange={e=>setPjForm({...pjForm,title:e.target.value})}/>
+            <input style={S.inp} placeholder="Yer (örn: B Blok 3. kat, WC yanı)" value={pjForm.loc} onChange={e=>setPjForm({...pjForm,loc:e.target.value})}/>
+            <textarea style={{...S.inp,minHeight:50}} placeholder="Detay / not (opsiyonel)" value={pjForm.desc} onChange={e=>setPjForm({...pjForm,desc:e.target.value})}/>
+            {isAdmin&&<div style={{display:"flex",gap:6,marginBottom:8}}>{[["mekanik","⚙️ Mekanik"],["elektrik","⚡ Elektrik"]].map(([k,l])=>(
+              <button key={k} onClick={()=>setPjForm({...pjForm,dept:k,asgs:[]})} style={{flex:1,...S.btnS(dept===k?C.accentD:C.bg,dept===k?C.accent:C.muted)}}>{l}</button>))}</div>}
+            <div style={S.lbl}>Kime? {gece?"(bu gece nöbetçi olanlar)":(dayKey!==todayStr()?"(yarın gündüz vardiyası)":"(bugün vardiyada olanlar)")} — birden fazla seçebilirsin</div>
+            <div style={{display:"flex",flexWrap:"wrap",gap:6,marginBottom:4}}>
+              <button onClick={()=>setPjForm({...pjForm,asgs:[],mode:"auto"})} style={chip(oto)}>🤖 Otomatik — en az işi olan</button>
+              <button onClick={()=>setPjForm({...pjForm,asgs:[],mode:"team"})} style={chip((pjForm.asgs||[]).length===0&&pjForm.mode==="team")}>👥 Ekip — ilk üstlenen</button>
+              {crew.map(u=>{const sel=pjForm.asgs||[];const k=sel.indexOf(u.id);return(<button key={u.id}
+                onClick={()=>setPjForm({...pjForm,asgs:k>=0?sel.filter(x=>x!==u.id):[...sel,u.id]})} style={chip(k>=0)}>
+                {k===0&&sel.length>1?"★ ":k>0?"+ ":""}{u.full_name}{pushOff(u.id)?" 🔕":""}</button>);})}
+            </div>
+            {(pjForm.asgs||[]).length>1&&<div style={{fontSize:10,color:C.dim,marginBottom:4}}>★ {getU(pjForm.asgs[0])?.full_name} sorumlu, diğerleri ekip. Hepsine bildirim gider; ekipten biri üstlenip kapatabilir.</div>}
+            {oto&&<div style={{fontSize:11,color:C.purple,marginBottom:4}}>{aday?<>🤖 Sıradaki: <b>{aday.u.full_name}</b> · açık işi {aday.n}{pushOff(aday.u.id)?" · 🔕 bildirimi kapalı":""}</>:"🤖 Vardiyada bu birimden uygun kimse görünmüyor — iş ekip işi olarak açılır"}</div>}
+            {crew.length===0&&<div style={{fontSize:10,color:C.orange}}>Çizelgede bu vardiyada {dept==="elektrik"?"elektrik":"mekanik"} personeli görünmüyor — "Ekip" seçilirse {pri==="acil"?"bildirim vardiyadaki diğer personele gider, ilk üstlenen alır.":"iş listede bekler; birimdeki herkes görür."}</div>}
+            <button style={S.btn(pri==="acil"?C.red:C.orange)} disabled={submitting} onClick={addPendingJob}>{pri==="acil"?"🔴 Acil iş emri aç":"🟡 İş emri aç"}</button>
+            <div style={{fontSize:10,color:C.dim,marginTop:6}}>{oto?`En az açık işi olana atanır ve ona bildirim gider. ${pri==="acil"?otoDk.acil:otoDk.normal} dk içinde üstlenmezse sıradakine geçer (en fazla 2 kez), sonra şefe haber gider.`
+              :pri==="acil"
+              ?((pjForm.asgs||[]).length>0?"Atananların hepsine anında bildirim gider. 30 dk içinde üstlenilmezse şefe, süre dolunca şefe ve sana bildirim gider."
+                          :"Vardiyadaki herkese bildirim gider; ilk üstlenen alır. 30 dk içinde kimse üstlenmezse şefe bildirim gider.")
+              :((pjForm.asgs||[]).length>0?"Atananların hepsine anında bildirim gider; son günün sabahı hatırlatma, süre dolunca şefe ve sana bildirim gider.":"Vardiyadaki birime bildirim gider; ilk üstlenen alır. Süre dolunca şefe ve sana bildirim gider.")}
+              {crew.some(u=>pushOff(u.id))&&<span style={{color:C.orange}}> 🔕 işaretlilerin telefonunda bildirim kapalı, onlara bildirim ulaşmaz.</span>}</div>
+          </div>);})()}
+        <div style={{display:"flex",gap:8,marginBottom:12}}>
+          {[["day","☀️ Gündüz",pjDay.length,C.orange],["night","🌙 Gece",pjNight.length,C.blue]].map(([k,lbl,n,cl])=>(
+            <button key={k} onClick={()=>setPjTab(k)} style={{flex:1,padding:"10px",borderRadius:10,border:`2px solid ${pjTab===k?cl:C.border}`,background:pjTab===k?cl+"22":"transparent",color:pjTab===k?cl:C.muted,fontWeight:700,fontSize:12,cursor:"pointer"}}>{lbl} ({n})</button>))}
+        </div>
+        {pjTab==="day"&&(<div>
+          {pjDay.length===0&&<div style={S.emp}>Gündüz bekleyen iş yok ✓</div>}
+          {pjDay.map(jobCard)}
+        </div>)}
+        {pjTab==="night"&&(<div>
+          {nightCrew.length>0&&<div style={{fontSize:11,color:C.dim,marginBottom:10}}>🌙 Bu gece nöbetçi: <b style={{color:C.blue}}>{nightCrew.map(u=>u.full_name).join(", ")}</b></div>}
+          {nightCrew.length===0&&<div style={{fontSize:11,color:C.orange,marginBottom:10}}>⚠ Bugün gece nöbetçisi atanmamış — Özet {">"} Günlük Yoklama'dan ☀️ tuşuna basarak ata</div>}
+          {pjMine.length>0&&<>
+            <div style={{...S.sec,fontSize:13,color:C.blue,marginBottom:8}}><span>🌙</span> Gece İşlerim ({pjMine.length})</div>
+            {pjMine.map(jobCard)}
+          </>}
+          {pjNight.filter(j=>!inJob(j,profile?.id)).length>0&&<>
+            <div style={{...S.sec,fontSize:13,marginTop:14,marginBottom:8}}><span>🌙</span> Diğer Gece İşleri</div>
+            {pjNight.filter(j=>!inJob(j,profile?.id)).map(jobCard)}
+          </>}
+          {pjNight.length===0&&pjNotDoneToday.length===0&&<div style={S.emp}>Geceye devredilen iş yok</div>}
+          {pjNotDoneToday.length>0&&<>
+            <div style={{...S.sec,fontSize:13,marginTop:14,marginBottom:8,color:C.red}}><span>✗</span> Bu Gece Yapılamayanlar ({pjNotDoneToday.length})</div>
+            <div style={{fontSize:11,color:C.dim,marginBottom:8}}>Yarın sabah otomatik olarak gündüz listesine aktarılacak.</div>
+            {pjNotDoneToday.map(j=>(<div key={j.id} style={{...S.crd,cursor:"default",opacity:0.75,borderLeft:`3px solid ${C.red}`}}>
+              <div style={{fontSize:13,fontWeight:600}}>{j.is_no?<span style={{color:C.muted,fontWeight:600,marginRight:6}}>#{j.is_no}</span>:null}{j.title}</div>
+              <div style={{fontSize:11,color:C.red,marginTop:4}}>✗ {j.not_done_reason||"—"}</div>
+            </div>))}
+          </>}
+        </div>)}
+        {doneJobs.length>0&&<div style={{marginTop:8}}>
+          <button style={{...S.btnS(C.bg,C.dim),width:"100%"}} onClick={()=>setPjShowDone(!pjShowDone)}>{pjShowDone?"▲ Tamamlananları gizle":`▼ Tamamlananlar (${doneJobs.length})`}</button>
+          {pjShowDone&&doneJobs.map(j=>{const cp=getU(j.completed_by);return(<div key={j.id} style={{...S.crd,opacity:.75,marginTop:8,cursor:"default"}}>
+            <div style={{fontSize:13,fontWeight:600,textDecoration:"line-through",color:C.dim}}>{j.is_no?<span style={{color:C.muted,fontWeight:600,marginRight:6}}>#{j.is_no}</span>:null}{j.title}</div>
+            <div style={{fontSize:10,color:C.green,marginTop:4}}>✅ {cp?.full_name||"—"} • {j.completed_at?new Date(j.completed_at).toLocaleString("tr-TR",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"}):""}{j.completed_note?` — ${j.completed_note}`:""}{j.done_photo?<> · <a href={j.done_photo} target="_blank" rel="noreferrer" style={{color:C.accent}}>📷 Fotoğraf</a></>:null}{j.request_photo?<> · <a href={j.request_photo} target="_blank" rel="noreferrer" style={{color:C.accent}}>🙋 Talep fotoğrafı</a></>:null}{(Array.isArray(j.extra_photos)?j.extra_photos:[]).map((u,i)=><span key={i}> · <a href={u} target="_blank" rel="noreferrer" style={{color:C.accent}}>📷 Ek {i+1}</a></span>)}</div>
+            {j.requester&&<div style={{fontSize:10,color:C.muted,marginTop:2}}>🙋 {j.requester}{j.requester_unit?` · ${j.requester_unit}`:""}</div>}
+            {canJobAct&&<div style={{marginTop:7,display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>{j.zorluk?zChip(j):null}<button style={{...S.btnS(C.bg,C.text),minHeight:40}} onClick={()=>setModDuz(isSatiri(j))}>✏️ Düzelt</button></div>}
+          </div>);})}
+        </div>}
+        <div style={{height:14}}/>
+        {canJobAct&&Array.isArray(pushIds)&&(()=>{const bugunEkip=new Set((shByDate[bugun]||[]).map(s=>s.personnel_id));
+          const kapali=bProfiles.filter(u=>(u.active||bugunEkip.has(u.id))&&(u.user_role==="personnel"||u.user_role==="viewer"||u.job_manager)&&pushOff(u.id));
+          if(kapali.length===0)return null;
+          return(<div style={{...S.lawBox,marginBottom:12,borderColor:C.orange+"55",background:C.orangeD}}>
+            <div style={{fontSize:12,fontWeight:800,color:C.orange}}>{"🔕 Bildirimi kapalı: "+kapali.length+" kişi — iş emri bildirimi bu kişilere ulaşmaz"}</div>
+            <div style={{fontSize:11,color:C.dim,marginTop:4}}>{kapali.map(u=>u.full_name).join(", ")}</div>
+            <div style={{fontSize:10,color:C.muted,marginTop:6}}>Her biri ya uygulamadaki "📲 Telegram'ı bağla"ya basmalı (en kolayı) ya da ana ekrandaki ikondan açıp "Bildirimleri aç"a basmalı. iPhone'da bildirim için önce "Ana Ekrana Ekle" gerekir.</div>
+          </div>);})()}
         {(canJobAct||isAmir)&&(()=>{const bid=selBuilding||profile?.building_id;const link=bid?`${window.location.origin}/?talep=${bid}`:"";
           const R=rapor.veri,T=R?.toplam;const sure=m=>m==null?"—":m>=120?`${Math.round(m/60)} sa`:`${m} dk`;
           const td={padding:"5px 3px",whiteSpace:"nowrap"};
@@ -2618,8 +2714,8 @@ function AppInner(){
             <div style={{display:"flex",gap:6,flexWrap:"wrap"}}>
               <button style={{...S.btnS(rapor.acik?C.accent:C.bg,rapor.acik?"#fff":C.text),flex:"1 1 130px"}} onClick={()=>{const ac=!rapor.acik;setRapor(r=>({...r,acik:ac}));if(ac)fetchRapor(rapor.donem);}}>📊 Performans</button>
               {canJobAct&&<button style={{...S.btnS(talepLink?C.accent:C.bg,talepLink?"#fff":C.text),flex:"1 1 130px"}} onClick={()=>setTalepLink(!talepLink)}>🧾 Talep formu linki</button>}
+              {canJobAct&&<button style={{...S.btnS(C.bg,C.text),flex:"1 1 130px"}} onClick={()=>setPage("aylik")}>📽 Aylık sunum</button>}
               {canJobAct&&<button style={{...S.btnS(tgPanel?"#229ED9":C.bg,tgPanel?"#fff":C.text),flex:"1 1 130px"}} onClick={()=>{setTgPanel(!tgPanel);if(!tgPanel)fetchTg();}}>📲 Telegram</button>}
-              {canJobAct&&zorBek.length>0&&<button style={{...S.btnS(C.orangeD,C.orange),flex:"1 1 130px"}} onClick={()=>setZorOnay(true)}>⚙️ Zorluk onayı ({zorBek.length})</button>}
             </div>
             {tgPanel&&canJobAct&&(()=>{
               const bagli=new Set(Array.isArray(tgDurum?.bagli_ids)?tgDurum.bagli_ids:[]);
@@ -2692,179 +2788,9 @@ function AppInner(){
               </>}
             </div>}
           </div>);})()}
-        {canJobAct&&Array.isArray(pushIds)&&(()=>{const bugunEkip=new Set((shByDate[bugun]||[]).map(s=>s.personnel_id));
-          const kapali=bProfiles.filter(u=>(u.active||bugunEkip.has(u.id))&&(u.user_role==="personnel"||u.user_role==="viewer"||u.job_manager)&&pushOff(u.id));
-          if(kapali.length===0)return null;
-          return(<div style={{...S.lawBox,marginBottom:12,borderColor:C.orange+"55",background:C.orangeD}}>
-            <div style={{fontSize:12,fontWeight:800,color:C.orange}}>{"🔕 Bildirimi kapalı: "+kapali.length+" kişi — iş emri bildirimi bu kişilere ulaşmaz"}</div>
-            <div style={{fontSize:11,color:C.dim,marginTop:4}}>{kapali.map(u=>u.full_name).join(", ")}</div>
-            <div style={{fontSize:10,color:C.muted,marginTop:6}}>Her biri ya uygulamadaki "📲 Telegram'ı bağla"ya basmalı (en kolayı) ya da ana ekrandaki ikondan açıp "Bildirimleri aç"a basmalı. iPhone'da bildirim için önce "Ana Ekrana Ekle" gerekir.</div>
-          </div>);})()}
-        {canJobAct&&(()=>{
-          const pri=pjForm.pri==="acil"?"acil":"normal";const prev=jobDuePreview(pri);
-          const gece=pri==="acil"&&prev.getHours()===8;
-          const dept=isAdmin?(pjForm.dept||profile?.department||"mekanik"):(profile?.department||"mekanik");
-          const crew=(gece?nightCrew:dayCrew).filter(u=>(u.department||"mekanik")===dept);
-          const oto=(pjForm.asgs||[]).length===0&&pjForm.mode!=="team";
-          const aday=oto?otoAday(crew,gece):null;
-          const chip=on=>({padding:"6px 10px",borderRadius:14,border:`1px solid ${on?C.accent:C.border}`,background:on?C.accentD:"transparent",color:on?C.accent:C.muted,fontSize:11,fontWeight:600,cursor:"pointer",WebkitAppearance:"none"});
-          return(<div style={S.crd}>
-            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,marginBottom:8}}>
-              <div style={{fontSize:13,fontWeight:700}}>➕ İş Emri Aç</div>
-              <button style={{...S.btnS(C.greenD,C.green),minHeight:32,padding:"6px 10px",fontSize:12}} disabled={submitting} onClick={openPaste}>📋 WhatsApp'tan yapıştır</button>
-            </div>
-            {pjForm.src==="paste"&&<div style={{display:"flex",justifyContent:"space-between",alignItems:"center",fontSize:11,color:C.green,background:C.greenD,borderRadius:8,padding:"6px 9px",marginBottom:8}}>
-              <span>📲 WhatsApp'tan{pjForm.req?` · talep eden: ${pjForm.req}`:""}</span>
-              <button style={{background:"none",border:"none",color:C.muted,fontSize:14,cursor:"pointer"}} onClick={()=>setPjForm({...pjForm,src:"app",req:""})}>✕</button></div>}
-            <div style={{display:"flex",gap:6,marginBottom:10}}>
-              {[["acil","🔴 Acil",C.red],["normal","🟡 Normal",C.orange]].map(([k,l,cl])=>(
-                <button key={k} onClick={()=>setPjForm({...pjForm,pri:k,asgs:[]})} style={{flex:1,padding:"10px 6px",borderRadius:10,border:`2px solid ${pri===k?cl:C.border}`,background:pri===k?cl+"22":"transparent",color:pri===k?cl:C.muted,cursor:"pointer",WebkitAppearance:"none"}}>
-                  <div style={{fontSize:13,fontWeight:800}}>{l}</div>
-                  <div style={{fontSize:10,marginTop:2}}>{k==="acil"?"aynı gün":"5 iş günü"} · son: {fDue(jobDuePreview(k))}</div>
-                </button>))}
-            </div>
-            {gece&&<div style={{fontSize:11,color:C.blue,marginBottom:8}}>🌙 Mesai bitimine 2 saatten az kaldı ya da mesai dışı — iş gece vardiyasına düşer, son: {fDue(prev)}</div>}
-            <input style={S.inp} placeholder="İş başlığı (örn: 3. kat klima su akıtıyor)" value={pjForm.title} onChange={e=>setPjForm({...pjForm,title:e.target.value})}/>
-            <input style={S.inp} placeholder="Yer (örn: B Blok 3. kat, WC yanı)" value={pjForm.loc} onChange={e=>setPjForm({...pjForm,loc:e.target.value})}/>
-            <textarea style={{...S.inp,minHeight:50}} placeholder="Detay / not (opsiyonel)" value={pjForm.desc} onChange={e=>setPjForm({...pjForm,desc:e.target.value})}/>
-            {isAdmin&&<div style={{display:"flex",gap:6,marginBottom:8}}>{[["mekanik","⚙️ Mekanik"],["elektrik","⚡ Elektrik"]].map(([k,l])=>(
-              <button key={k} onClick={()=>setPjForm({...pjForm,dept:k,asgs:[]})} style={{flex:1,...S.btnS(dept===k?C.accentD:C.bg,dept===k?C.accent:C.muted)}}>{l}</button>))}</div>}
-            <div style={S.lbl}>Kime? {gece?"(bu gece nöbetçi olanlar)":(dayKey!==todayStr()?"(yarın gündüz vardiyası)":"(bugün vardiyada olanlar)")} — birden fazla seçebilirsin</div>
-            <div style={{display:"flex",flexWrap:"wrap",gap:6,marginBottom:4}}>
-              <button onClick={()=>setPjForm({...pjForm,asgs:[],mode:"auto"})} style={chip(oto)}>🤖 Otomatik — en az işi olan</button>
-              <button onClick={()=>setPjForm({...pjForm,asgs:[],mode:"team"})} style={chip((pjForm.asgs||[]).length===0&&pjForm.mode==="team")}>👥 Ekip — ilk üstlenen</button>
-              {crew.map(u=>{const sel=pjForm.asgs||[];const k=sel.indexOf(u.id);return(<button key={u.id}
-                onClick={()=>setPjForm({...pjForm,asgs:k>=0?sel.filter(x=>x!==u.id):[...sel,u.id]})} style={chip(k>=0)}>
-                {k===0&&sel.length>1?"★ ":k>0?"+ ":""}{u.full_name}{pushOff(u.id)?" 🔕":""}</button>);})}
-            </div>
-            {(pjForm.asgs||[]).length>1&&<div style={{fontSize:10,color:C.dim,marginBottom:4}}>★ {getU(pjForm.asgs[0])?.full_name} sorumlu, diğerleri ekip. Hepsine bildirim gider; ekipten biri üstlenip kapatabilir.</div>}
-            {oto&&<div style={{fontSize:11,color:C.purple,marginBottom:4}}>{aday?<>🤖 Sıradaki: <b>{aday.u.full_name}</b> · açık işi {aday.n}{pushOff(aday.u.id)?" · 🔕 bildirimi kapalı":""}</>:"🤖 Vardiyada bu birimden uygun kimse görünmüyor — iş ekip işi olarak açılır"}</div>}
-            {crew.length===0&&<div style={{fontSize:10,color:C.orange}}>Çizelgede bu vardiyada {dept==="elektrik"?"elektrik":"mekanik"} personeli görünmüyor — "Ekip" seçilirse {pri==="acil"?"bildirim vardiyadaki diğer personele gider, ilk üstlenen alır.":"iş listede bekler; birimdeki herkes görür."}</div>}
-            <button style={S.btn(pri==="acil"?C.red:C.orange)} disabled={submitting} onClick={addPendingJob}>{pri==="acil"?"🔴 Acil iş emri aç":"🟡 İş emri aç"}</button>
-            <div style={{fontSize:10,color:C.dim,marginTop:6}}>{oto?`En az açık işi olana atanır ve ona bildirim gider. ${pri==="acil"?otoDk.acil:otoDk.normal} dk içinde üstlenmezse sıradakine geçer (en fazla 2 kez), sonra şefe haber gider.`
-              :pri==="acil"
-              ?((pjForm.asgs||[]).length>0?"Atananların hepsine anında bildirim gider. 30 dk içinde üstlenilmezse şefe, süre dolunca şefe ve sana bildirim gider."
-                          :"Vardiyadaki herkese bildirim gider; ilk üstlenen alır. 30 dk içinde kimse üstlenmezse şefe bildirim gider.")
-              :((pjForm.asgs||[]).length>0?"Atananların hepsine anında bildirim gider; son günün sabahı hatırlatma, süre dolunca şefe ve sana bildirim gider.":"Vardiyadaki birime bildirim gider; ilk üstlenen alır. Süre dolunca şefe ve sana bildirim gider.")}
-              {crew.some(u=>pushOff(u.id))&&<span style={{color:C.orange}}> 🔕 işaretlilerin telefonunda bildirim kapalı, onlara bildirim ulaşmaz.</span>}</div>
-          </div>);})()}
-        <div style={{display:"flex",gap:8,marginBottom:12}}>
-          {[["day","☀️ Gündüz",pjDay.length,C.orange],["night","🌙 Gece",pjNight.length,C.blue]].map(([k,lbl,n,cl])=>(
-            <button key={k} onClick={()=>setPjTab(k)} style={{flex:1,padding:"10px",borderRadius:10,border:`2px solid ${pjTab===k?cl:C.border}`,background:pjTab===k?cl+"22":"transparent",color:pjTab===k?cl:C.muted,fontWeight:700,fontSize:12,cursor:"pointer"}}>{lbl} ({n})</button>))}
-        </div>
-        {pjTab==="day"&&(<div>
-          {pjDay.length===0&&<div style={S.emp}>Gündüz bekleyen iş yok ✓</div>}
-          {pjDay.map(jobCard)}
-        </div>)}
-        {pjTab==="night"&&(<div>
-          {nightCrew.length>0&&<div style={{fontSize:11,color:C.dim,marginBottom:10}}>🌙 Bu gece nöbetçi: <b style={{color:C.blue}}>{nightCrew.map(u=>u.full_name).join(", ")}</b></div>}
-          {nightCrew.length===0&&<div style={{fontSize:11,color:C.orange,marginBottom:10}}>⚠ Bugün gece nöbetçisi atanmamış — Özet {">"} Günlük Yoklama'dan ☀️ tuşuna basarak ata</div>}
-          {pjMine.length>0&&<>
-            <div style={{...S.sec,fontSize:13,color:C.blue,marginBottom:8}}><span>🌙</span> Gece İşlerim ({pjMine.length})</div>
-            {pjMine.map(jobCard)}
-          </>}
-          {pjNight.filter(j=>!inJob(j,profile?.id)).length>0&&<>
-            <div style={{...S.sec,fontSize:13,marginTop:14,marginBottom:8}}><span>🌙</span> Diğer Gece İşleri</div>
-            {pjNight.filter(j=>!inJob(j,profile?.id)).map(jobCard)}
-          </>}
-          {pjNight.length===0&&pjNotDoneToday.length===0&&<div style={S.emp}>Geceye devredilen iş yok</div>}
-          {pjNotDoneToday.length>0&&<>
-            <div style={{...S.sec,fontSize:13,marginTop:14,marginBottom:8,color:C.red}}><span>✗</span> Bu Gece Yapılamayanlar ({pjNotDoneToday.length})</div>
-            <div style={{fontSize:11,color:C.dim,marginBottom:8}}>Yarın sabah otomatik olarak gündüz listesine aktarılacak.</div>
-            {pjNotDoneToday.map(j=>(<div key={j.id} style={{...S.crd,cursor:"default",opacity:0.75,borderLeft:`3px solid ${C.red}`}}>
-              <div style={{fontSize:13,fontWeight:600}}>{j.is_no?<span style={{color:C.muted,fontWeight:600,marginRight:6}}>#{j.is_no}</span>:null}{j.title}</div>
-              <div style={{fontSize:11,color:C.red,marginTop:4}}>✗ {j.not_done_reason||"—"}</div>
-            </div>))}
-          </>}
-        </div>)}
-        {doneJobs.length>0&&<div style={{marginTop:8}}>
-          <button style={{...S.btnS(C.bg,C.dim),width:"100%"}} onClick={()=>setPjShowDone(!pjShowDone)}>{pjShowDone?"▲ Tamamlananları gizle":`▼ Tamamlananlar (${doneJobs.length})`}</button>
-          {pjShowDone&&doneJobs.map(j=>{const cp=getU(j.completed_by);return(<div key={j.id} style={{...S.crd,opacity:.75,marginTop:8,cursor:"default"}}>
-            <div style={{fontSize:13,fontWeight:600,textDecoration:"line-through",color:C.dim}}>{j.is_no?<span style={{color:C.muted,fontWeight:600,marginRight:6}}>#{j.is_no}</span>:null}{j.title}</div>
-            <div style={{fontSize:10,color:C.green,marginTop:4}}>✅ {cp?.full_name||"—"} • {j.completed_at?new Date(j.completed_at).toLocaleString("tr-TR",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"}):""}{j.completed_note?` — ${j.completed_note}`:""}{j.done_photo?<> · <a href={j.done_photo} target="_blank" rel="noreferrer" style={{color:C.accent}}>📷 Fotoğraf</a></>:null}{j.request_photo?<> · <a href={j.request_photo} target="_blank" rel="noreferrer" style={{color:C.accent}}>🙋 Talep fotoğrafı</a></>:null}{(Array.isArray(j.extra_photos)?j.extra_photos:[]).map((u,i)=><span key={i}> · <a href={u} target="_blank" rel="noreferrer" style={{color:C.accent}}>📷 Ek {i+1}</a></span>)}</div>
-            {j.requester&&<div style={{fontSize:10,color:C.muted,marginTop:2}}>🙋 {j.requester}{j.requester_unit?` · ${j.requester_unit}`:""}</div>}
-            {j.zorluk&&canJobAct&&<div style={{marginTop:5}}>{zChip(j)}</div>}
-          </div>);})}
-        </div>}
       </div>)}
-      {faultTab==="bakim"&&(()=>{
-        const cp=curPer();
-        const rows=mtView==="month"?mtThisMonth:mtView==="overdue"?mtOverdue:[];
-        const card=(x)=>{
-          const p=x.plan,per=x.period;
-          const lg=mtLogOf(p.id,per);
-          const st=lg?.status||"planned";
-          const meta=MT_ST[st]||MT_ST.planned;
-          const late=per<cp&&st!=="done"&&st!=="skipped";
-          const act=canMtAct(p);
-          const db=getU(lg?.done_by);
-          return(<div key={p.id+"-"+per} style={{...S.crd,cursor:"default",borderLeft:`4px solid ${late?C.red:meta[1]}`}}>
-            <div style={{display:"flex",justifyContent:"space-between",alignItems:"start",gap:8}}>
-              <div style={{flex:1}}>
-                <div style={{fontSize:13,fontWeight:700,lineHeight:1.3}}>{p.system_name}</div>
-                <div style={{fontSize:11,color:C.dim,marginTop:3}}>{fPer(per)}{p.device_count?` • ${p.device_count} cihaz`:""}</div>
-              </div>
-              <div style={S.tag(meta[1]+"22",meta[1])}>{meta[0]}</div>
-            </div>
-            <div style={{display:"flex",gap:6,marginTop:8,flexWrap:"wrap"}}>
-              <div style={S.tag(p.provider==="own"?C.accentD:C.purpleD,p.provider==="own"?C.accent:C.purple)}>{p.provider==="own"?"👷 Kendi Ekip":"🏢 Dış Firma"}</div>
-              {late&&<div style={S.tag(C.redD,C.red)}>⏰ Gecikmiş</div>}
-              {p.notes&&<div style={S.tag(C.bg,C.muted)}>📝 {p.notes}</div>}
-            </div>
-            {st==="done"&&<div style={{fontSize:11,color:C.green,marginTop:8}}>✓ {fD(lg.done_date)}{db?` • ${db.full_name}`:""}{lg.company?` • ${lg.company}`:""}{lg.notes?` — ${lg.notes}`:""}</div>}
-            {st==="skipped"&&<div style={{fontSize:11,color:C.muted,marginTop:8}}>⏭ Atlandı: {lg.notes||"—"}</div>}
-            {act&&<div style={{display:"flex",gap:8,marginTop:10,flexWrap:"wrap"}}>
-              {st==="planned"&&<button style={{...S.btnS(C.orangeD,C.orange),flex:"1 1 90px"}} disabled={submitting} onClick={()=>mtStart(p,per)}>▶ Başlat</button>}
-              {st!=="done"&&<button style={{...S.btnS(C.greenD,C.green),flex:"1 1 110px"}} disabled={submitting} onClick={()=>mtOpenDone(p,per)}>✓ Tamamlandı</button>}
-              {st==="done"&&<button style={{...S.btnS(C.bg,C.dim),flex:"1 1 90px"}} onClick={()=>mtOpenDone(p,per)}>✏️ Düzelt</button>}
-              {st!=="done"&&st!=="skipped"&&<button style={{...S.btnS(C.bg,C.muted),flex:"1 1 80px"}} disabled={submitting} onClick={()=>mtSkip(p,per)}>⏭ Atla</button>}
-            </div>}
-          </div>);
-        };
-        return(<div>
-          <div style={{display:"flex",gap:6,marginBottom:12}}>
-            {[["month","Bu Ay",mtOpenThisMonth.length],["overdue","Gecikmiş",mtOverdue.length],["calendar","Takvim",0]].map(([k,l,n])=>(
-              <button key={k} onClick={()=>setMtView(k)} style={{flex:1,padding:"9px 4px",borderRadius:9,border:"1px solid "+(mtView===k?C.accent:C.border),background:mtView===k?C.accentD:"transparent",color:mtView===k?C.accent:C.muted,fontWeight:700,fontSize:11,cursor:"pointer"}}>{l}{n>0?` (${n})`:""}</button>))}
-          </div>
-          {bMaintPlans.length===0&&<div style={S.emp}>Bu bina/departman için bakım planı tanımlı değil</div>}
-          {mtView==="calendar"?(<div>
-            <div style={{fontSize:11,color:C.dim,marginBottom:8}}>Dolu kutu = o ay planlı bakım var. Yatay kaydır.</div>
-            <div style={{overflowX:"auto",WebkitOverflowScrolling:"touch",paddingBottom:8}}>
-              <div style={{minWidth:150+mtMonths.length*40}}>
-                <div style={{display:"flex",alignItems:"flex-end",paddingBottom:4,borderBottom:`1px solid ${C.border}`}}>
-                  <div style={{width:150,minWidth:150,fontSize:9,color:C.muted,fontWeight:700}}>SİSTEM</div>
-                  {mtMonths.map(m=><div key={m} style={{width:40,minWidth:40,textAlign:"center",fontSize:9,fontWeight:700,color:m===cp?C.accent:C.muted,whiteSpace:"pre-line",lineHeight:1.2}}>{fPerShort(m)}</div>)}
-                </div>
-                {bMaintPlans.map(p=>(<div key={p.id} style={{display:"flex",alignItems:"center",borderBottom:`1px solid ${C.border}`,minHeight:36}}>
-                  <div style={{width:150,minWidth:150,fontSize:10,color:C.text,paddingRight:6,lineHeight:1.25}}>
-                    <span style={{color:p.provider==="own"?C.accent:C.purple}}>{p.provider==="own"?"👷":"🏢"} </span>
-                    {String(p.system_name||"").length>44?String(p.system_name).slice(0,42)+"…":p.system_name}
-                  </div>
-                  {mtMonths.map(m=>{
-                    const planned=(Array.isArray(p.months)?p.months:[]).includes(m);
-                    if(!planned)return<div key={m} style={{width:40,minWidth:40}}/>;
-                    const st=mtStatusOf(p.id,m);
-                    const late=m<cp&&st!=="done"&&st!=="skipped";
-                    const meta=MT_ST[st]||MT_ST.planned;
-                    const cl=late?C.red:meta[1];
-                    return(<div key={m} style={{width:40,minWidth:40,display:"flex",justifyContent:"center"}}>
-                      <div onClick={()=>setMtView(m<cp?"overdue":"month")} title={fPer(m)+" — "+meta[0]} style={{width:26,height:22,borderRadius:5,background:cl,opacity:(st==="planned"&&!late)?0.4:1,display:"flex",alignItems:"center",justifyContent:"center",fontSize:11,fontWeight:700,color:"#fff",cursor:"pointer"}}>{st==="done"?"✓":st==="skipped"?"⏭":late?"!":""}</div>
-                    </div>);})}
-                </div>))}
-              </div>
-            </div>
-            <div style={{display:"flex",gap:10,flexWrap:"wrap",marginTop:10,fontSize:10,color:C.dim}}>
-              <span><b style={{color:C.green}}>✓</b> Tamamlandı</span>
-              <span><b style={{color:C.red}}>!</b> Gecikmiş</span>
-              <span><b style={{color:C.orange}}>■</b> Devam ediyor</span>
-              <span><b style={{color:C.muted}}>■</b> Planlı</span>
-            </div>
-          </div>):(<div>
-            {bMaintPlans.length>0&&rows.length===0&&<div style={S.emp}>{mtView==="month"?"Bu ay vadesi gelen bakım yok ✓":"Gecikmiş bakım yok ✓"}</div>}
-            {rows.map(card)}
-          </div>)}
-        </div>);
-      })()}
+      {faultTab==="bakim"&&<Bakim T={aylikT} planlar={bMaintPlans} loglar={maintLogs} isler={pendingJobs} kisiler={profiles} yonetir={canMtAct} isGunu={isWorkday} gorunum={mtView} setGorunum={setMtView} mesgul={submitting} tik={bakimTik}
+        onForm={(plan,donem)=>setModForm({plan,donem})} onPlan={setModEditPlan} onTamam={mtOpenDone} onAtla={mtSkip}/>}
       {faultTab==="asansor"&&(()=>{
         const faultByEv=id=>evOpen.find(f=>f.elevator_id===id);
         const ASANSOR_YETKILI=["5372cbf9-823a-47fd-8bf5-a78565c31ce3","47f4e76b-3a89-4805-816f-b2e1f6e260a1","042a97db-b8eb-4b65-ae92-df00301d78d0"]; // Eyub + Arif + Yilmaz
@@ -3685,7 +3611,7 @@ function AppInner(){
   const renderZorluk=()=>{
     if(!modZorluk)return null;const m=modZorluk,j=m.j;
     const tipler=jobTypes.filter(t=>t.zorluk===m.z);
-    const kay=j.zorluk_kaynak==="sef"?"şef onaylı":j.zorluk_kaynak==="varsayilan"?"metinden çıkarılamadı (varsayılan)":"sistem tahmini";
+    const kay=j.zorluk_kaynak==="sef"?"şef onaylı":j.zorluk_kaynak==="ai"?`yapay zekâ verdi${j.zorluk_neden?`: ${j.zorluk_neden}`:""}`:j.zorluk_kaynak==="varsayilan"?"metinden çıkarılamadı (varsayılan)":"sistem tahmini";
     const tipAd=(jobTypes.find(t=>t.kod===j.is_tipi)||{}).ad;
     return(<div data-geri="1" style={S.mod} onClick={()=>{if(!submitting)setModZorluk(null);}}><div style={S.modC} onClick={e=>e.stopPropagation()}><div style={S.modH}/>
       <div style={{fontSize:16,fontWeight:800}}>⚙️ İş zorluğu</div>
@@ -4000,6 +3926,10 @@ function AppInner(){
             <div style={{fontSize:24}}>📋</div>
           </div>
         </div>);})()}
+      {canJobAct&&<YukKarti T={aylikT} tik={yukTik} onAc={()=>setPage("yuk")}/>}
+      {canJobAct&&<button onClick={()=>setPage("aylik")} style={{...S.crd,display:"flex",justifyContent:"space-between",alignItems:"center",gap:10,width:"100%",textAlign:"left",fontFamily:"inherit",color:C.text,marginBottom:12,WebkitAppearance:"none"}}>
+        <span><span style={{display:"block",fontSize:15,fontWeight:700}}>Aylık işler ve sunum</span><span style={{display:"block",fontSize:13,color:C.dim,marginTop:3}}>Eksik fotoğraf ve yazıları tamamla, yapılmış iş ekle, sunumu indir</span></span>
+        <span aria-hidden="true" style={{color:C.accent}}><Ico n="chev" s={20}/></span></button>}
       {fmWaitingFaults.length>0&&<div onClick={()=>{setPage("faults");setFaultTab("active");}} style={{...S.crd,border:`2px solid ${C.orange}`,marginBottom:12,cursor:"pointer"}}>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
           <div>
@@ -5030,26 +4960,6 @@ function AppInner(){
     </div></div>);
   };
 
-  const renderPlanEdit=()=>{
-    if(!modEditPlan)return null;
-    const p=modEditPlan;
-    return(<div data-geri="1" style={S.mod} onClick={()=>setModEditPlan(null)}><div style={S.modC} onClick={e=>e.stopPropagation()}><div style={S.modH}/>
-      <div style={{fontSize:16,fontWeight:700,marginBottom:4}}>🛠 Plan Düzenle</div>
-      <div style={{fontSize:12,color:C.dim,marginBottom:14}}>{p.system_name}</div>
-      <div style={S.lbl}>Cihaz Adedi (Kasımpaşa gerçek sayı)</div>
-      <input style={S.inp} type="number" inputMode="numeric" min="0" value={p.device_count===null||p.device_count===undefined?"":p.device_count} onChange={e=>setModEditPlan({...p,device_count:e.target.value})} placeholder="örn: 12"/>
-      <div style={S.lbl}>Not</div>
-      <textarea style={{...S.inp,minHeight:60}} value={p.notes||""} onChange={e=>setModEditPlan({...p,notes:e.target.value})} placeholder="Sözleşme no, firma, özel talimat..."/>
-      <label style={{display:"flex",alignItems:"center",gap:8,fontSize:13,color:C.text,marginBottom:12,cursor:"pointer",background:C.bg,borderRadius:10,padding:"10px 12px",border:`1px solid ${C.border}`}}>
-        <input type="checkbox" checked={p.active!==false} onChange={e=>setModEditPlan({...p,active:e.target.checked})}/>
-        <span>Plan aktif</span>
-      </label>
-      <div style={{fontSize:11,color:C.dim,marginBottom:10}}>Planlı aylar: {(Array.isArray(p.months)?p.months:[]).map(fPer).join(" · ")||"—"}</div>
-      <button style={S.btn(C.accent)} disabled={submitting} onClick={savePlan}>{submitting?"...":"Kaydet"}</button>
-      <button style={S.btn(C.border,C.text)} onClick={()=>setModEditPlan(null)}>Kapat</button>
-    </div></div>);
-  };
-
   const renderPlanNew=()=>{
     if(!modNewPlan)return null;
     const opts=[];{const base=curPer();for(let i=0;i<18;i++)opts.push(perAdd(base,i));}
@@ -5108,7 +5018,8 @@ function AppInner(){
     const fotoGerek=kapMuaf?1:Math.max(1,Math.max(1,kapKural.foto)-(/^https:\/\//.test(j.request_photo||"")?1:0));
     const fotoEksik=Math.max(0,fotoGerek-tamam);
     const notSart=!kapMuaf&&kapKural.not,notOk=!notSart||kapNotGecerli(md.note);
-    const hazir=tamam>0&&!yuk&&fotoEksik===0&&notOk;
+    const fotosuzAcik=kapMuaf&&md.fotolar.length===0,fotosuzOk=fotosuzAcik&&String(md.fotosuz||"").trim().length>=5;
+    const hazir=(fotosuzOk||(tamam>0&&fotoEksik===0))&&!yuk&&notOk;
     const sec=md.secim||{};
     const oneri=Array.isArray(md.oneri)?md.oneri:[];const oneriIds=new Set(oneri.map(o=>o.id));
     const ekstra=Object.keys(sec).filter(id=>!oneriIds.has(id));
@@ -5134,6 +5045,8 @@ function AppInner(){
       <div style={{fontSize:12,color:C.dim,marginBottom:12}}>{j.is_no?`#${j.is_no} `:""}{j.title}{j.location?` · 📍 ${j.location}`:""}</div>
       <div style={S.lbl}>📷 Fotoğraf <span style={{fontWeight:400,color:C.muted}}>({fotoGerek>1?`en az ${fotoGerek} · önceki ve bitmiş hali`:"zorunlu"}{tamam?` · ${tamam} hazır`:""})</span></div>
       <div style={{display:"flex",gap:8,marginBottom:8}}>{fotoSec(true)}{fotoSec(false)}</div>
+      {fotosuzAcik&&(md.fotosuz===null?<button onClick={()=>setModDone(m=>m?{...m,fotosuz:""}:m)} style={{border:"none",background:"none",color:C.accent,fontSize:13,fontWeight:700,minHeight:40,padding:"4px 0",marginBottom:4,fontFamily:"inherit",cursor:"pointer"}}>Fotoğraf yok, nedenini yaz</button>
+        :<label style={{display:"block",fontSize:12,color:C.dim,marginBottom:4}}>Fotoğraf neden yok?<input aria-label="Fotoğraf neden yok?" autoFocus style={{...S.inp,marginTop:4,marginBottom:6}} value={md.fotosuz} maxLength={60} placeholder="Örn: eski iş, çekilmemiş" onChange={e=>{const v=e.target.value;setModDone(m=>m?{...m,fotosuz:v}:m);}}/></label>)}
       {md.fotolar.length>0&&<div style={{display:"flex",gap:8,flexWrap:"wrap",marginBottom:8}}>
         {md.fotolar.map(f=>(<div key={f.id} style={{position:"relative",width:64,height:64,borderRadius:10,overflow:"hidden",background:C.bg,border:`1px solid ${f.durum==="hata"?C.red:C.border}`}}>
           {f.onizleme&&<img src={f.onizleme} alt="" style={{width:"100%",height:"100%",objectFit:"cover",opacity:f.durum==="tamam"?1:0.45}}/>}
@@ -5153,10 +5066,12 @@ function AppInner(){
       {sonuc.length>0&&<div style={{background:C.bg,borderRadius:10,padding:4,marginBottom:10}}>{sonuc.map(m=>(
         <button key={m.id} onClick={()=>{dokun(m.id,m.tur==="sarf");setModDone(x=>x?{...x,ara:""}:x);}} style={{display:"flex",justifyContent:"space-between",gap:8,width:"100%",padding:"10px 8px",border:"none",background:"transparent",color:C.text,fontSize:13,cursor:"pointer",textAlign:"left",WebkitAppearance:"none",fontFamily:"inherit"}}>
           <span style={{minWidth:0}}>{m.name}{m.tur==="sarf"?<span style={{color:C.muted}}> · sarf</span>:null}</span><span style={{color:C.muted,flexShrink:0}}>{sayi(m.current_stock)} {m.unit||""}</span></button>))}</div>}
-      {Object.keys(sec).length>0&&<div style={{fontSize:11,color:C.dim,marginBottom:8}}>Parçalar kapanınca stoktan düşer (15 dk içinde Telegram'dan geri alınabilir). Sarf yalnız "kullanıldı" işaretlenir; stok haftalık sayımla düzelir.</div>}
+      {Object.keys(sec).length>0&&<div style={{fontSize:11,color:C.dim,marginBottom:8}}>Parçalar kapanınca stoktan düşer (15 dk içinde Telegram'dan geri alınabilir). Sarf yalnız "kullanıldı" işaretlenir; stok aylık sayımla düzelir.</div>}
       <div style={S.lbl}>{notSart?"✍️ Ne yapıldı?":"Not"} <span style={{fontWeight:400,color:C.muted}}>({notSart?"zorunlu · rapora girer":"isteğe bağlı"})</span></div>
       <textarea style={{...S.inp,minHeight:56}} placeholder="Örn: Sifon contası değiştirildi, kaçak kesildi" value={md.note} onChange={e=>{const v=e.target.value;setModDone(m=>m?{...m,note:v}:m);}}/>
-      <button style={{...S.btn(hazir?C.green:C.border,hazir?"#fff":C.muted)}} disabled={submitting||yuk||tamam===0} onClick={submitDone}>{submitting?"Kaydediliyor…":yuk?"📷 Fotoğraf yükleniyor…":tamam===0?"📷 Önce fotoğraf çek":fotoEksik>0?`📷 ${fotoEksik} fotoğraf daha çek`:!notOk?"✍️ Ne yapıldığını yaz":"✅ İşi kapat"}</button>
+      {md.sureSor&&<div role="group" aria-label="Kaç dakika sürdü?" style={{marginBottom:10}}><div style={S.lbl}>⏱ Kaç dakika sürdü? <span style={{fontWeight:400,color:C.muted}}>(yalnız çalışılan süre)</span></div>
+        <div style={{display:"flex",flexWrap:"wrap",gap:6}}>{SURE_CIP.map(([d,a])=>{const on=md.sure===d;return <button key={d} aria-pressed={on} onClick={()=>setModDone(m=>m?{...m,sure:on?null:d}:m)} style={{minHeight:40,padding:"8px 12px",borderRadius:20,border:`1px solid ${on?C.accent:C.border}`,background:on?C.accentD:C.card,color:on?C.accent:C.text,fontSize:13,fontWeight:on?700:500,cursor:"pointer",fontFamily:"inherit",WebkitAppearance:"none"}}>{a}</button>;})}</div></div>}
+      <button style={{...S.btn(hazir?C.green:C.border,hazir?"#fff":C.muted)}} disabled={submitting||yuk||(tamam===0&&!fotosuzOk)} onClick={submitDone}>{submitting?"Kaydediliyor…":yuk?"📷 Fotoğraf yükleniyor…":fotosuzAcik&&md.fotosuz!==null?"✅ Fotoğrafsız kapat":tamam===0?"📷 Önce fotoğraf çek":fotoEksik>0?`📷 ${fotoEksik} fotoğraf daha çek`:!notOk?"✍️ Ne yapıldığını yaz":"✅ İşi kapat"}</button>
       {!j.bekle_bas&&j.claimed_by&&!isAmir&&<button style={S.btn(C.bg,C.orange)} disabled={submitting} onClick={()=>{const jj=j;setModDone(null);openBekle(jj);}}>⏸️ Bitmedi — beklemeye al</button>}
       <button style={S.btn(C.bg,C.muted)} disabled={submitting} onClick={()=>setModDone(null)}>Vazgeç</button>
     </div></div>);
@@ -5269,10 +5184,10 @@ function AppInner(){
     const R=sayim.sonuc;
     return(<div>
       <div style={{...S.crd,cursor:"default",borderColor:is?C.purple+"55":C.border}}>
-        {is?<><div style={{fontSize:14,fontWeight:800,color:C.purple}}>🧮 Haftalık sayım · #{is.is_no}</div>
+        {is?<><div style={{fontSize:14,fontWeight:800,color:C.purple}}>🧮 Depo sayımı · #{is.is_no}</div>
           <div style={{fontSize:11,color:C.dim,marginTop:2}}>👤 {is.atanan||"ekip"} · {bekleyen.length} kalem kaldı{is.son?` · son: ${fDue(is.son)}`:""}</div></>
           :<><div style={{fontSize:14,fontWeight:800}}>🧮 Stok sayımı</div>
-          <div style={{fontSize:11,color:C.dim,marginTop:2}}>Planlı sayım yok. Pazar akşamı nöbetçiye 10 kalemlik sayım düşer. İstersen aşağıdakileri şimdi say.</div></>}
+          <div style={{fontSize:11,color:C.dim,marginTop:2}}>Açık sayım yok. Her ayın ilk iş günü 50 kalemlik sayım açılır. İstersen aşağıdakileri şimdi say.</div></>}
         <div style={{fontSize:11,color:C.dim,marginTop:6}}>Rafta gördüğün miktarı yaz. Sistemdeki sayı kayıttan sonra görünür. Fark stok defterine "sayım" olarak işlenir, kimsenin karnesine yazılmaz.</div>
       </div>
       {sayim.yuk&&!v&&<div style={S.emp}>Yükleniyor…</div>}
@@ -5433,8 +5348,8 @@ function AppInner(){
     setSubmitting(false);
   }
   const otWarnBox=(o,mb=8)=>{const w=otWarn(o);if(!w.length)return null;return(<div style={{background:C.redD,border:`1px solid ${C.red}33`,borderRadius:10,padding:"8px 10px",marginBottom:mb}}><div style={{fontSize:12,fontWeight:700,color:C.red}}>Kontrol et: {w.join(" · ")}</div></div>);};
-  const navItems=isAmir?[{k:"faults",i:"🔧",l:"Arızalar"}]:isAdmin?[{k:"dashboard",i:"📊",l:"Özet"},{k:"faults",i:"🔧",l:"Arızalar"},{k:"depo",i:"📦",l:"Depo"},{k:"calendar",i:"📅",l:"Takvim"},{k:"approvals",i:"✅",l:"Onaylar"},{k:"admin",i:"⚙️",l:"Yönetim"}]:(isChef||isViewer)?[{k:"dashboard",i:"📊",l:"Özet"},{k:"faults",i:"🔧",l:"Arızalar"},{k:"depo",i:"📦",l:"Depo"},{k:"calendar",i:"📅",l:"Takvim"},{k:"approvals",i:isViewer?"👁":"✅",l:isViewer?"Takip":"Onaylar"}]:[{k:"dashboard",i:"📊",l:"Özet"},{k:"faults",i:"🔧",l:"Arızalar"},{k:"depo",i:"📦",l:"Depo"},{k:"calendar",i:"📅",l:"Takvim"}];
-  const a2=(pg,k)=>pg===k||(k==="dashboard"&&pg==="person")||(k==="admin"&&(pg==="otpay"||pg==="otadj"));
+  const navItems=isAmir?[{k:"faults",i:"🔧",l:"Arızalar"}]:isAdmin?[{k:"dashboard",i:"📊",l:"Özet"},{k:"faults",i:"🔧",l:"İşler"},{k:"depo",i:"📦",l:"Depo"},{k:"calendar",i:"📅",l:"Takvim"},{k:"approvals",i:"✅",l:"Onaylar"},{k:"admin",i:"⚙️",l:"Yönetim"}]:(isChef||isViewer)?[{k:"dashboard",i:"📊",l:"Özet"},{k:"faults",i:"🔧",l:"İşler"},{k:"depo",i:"📦",l:"Depo"},{k:"calendar",i:"📅",l:"Takvim"},{k:"approvals",i:isViewer?"👁":"✅",l:isViewer?"Takip":"Onaylar"}]:[{k:"dashboard",i:"📊",l:"Özet"},{k:"faults",i:"🔧",l:"İşler"},{k:"depo",i:"📦",l:"Depo"},{k:"calendar",i:"📅",l:"Takvim"}];
+  const a2=(pg,k)=>pg===k||(k==="dashboard"&&["person","aylik","yuk","arsiv"].includes(pg))||(k==="admin"&&(pg==="otpay"||pg==="otadj"));
   const roleLabel=isAdmin?"Yönetici":isChef?"Şef":isViewer?"İzleyici":isAmir?"Amir":"Personel";
   const renderMe=()=>{
     if(!showMe)return null;
@@ -5498,8 +5413,12 @@ function AppInner(){
         {page==="admin"&&renderAdmin()}
         {page==="otpay"&&renderOtPay()}
         {page==="otadj"&&renderAdj()}
+        {page==="yuk"&&canJobAct&&<Yuk T={aylikT} tik={yukTik} onGeri={()=>setPage(anaSayfa)}/>}
+        {page==="aylik"&&canJobAct&&<Aylik T={aylikT} kisiler={bProfiles} tik={zorTik} onGeri={()=>setPage(anaSayfa)} onDegisti={fetchPendingJobs} onArsiv={()=>setPage("arsiv")}/>}
+        {page==="arsiv"&&canJobAct&&<Arsiv T={aylikT} onGeri={()=>setPage("aylik")}/>}
       </div>
-      <div style={S.nav}>{navItems.map(n=>(<button key={n.k} aria-current={a2(page,n.k)?"page":undefined} style={S.navB(a2(page,n.k))} onClick={()=>{setPage(n.k);setSelPerson(null);if(n.k!=="calendar"){setCalMode("view");setCalSel([]);}}}><Ico n={n.k==="approvals"&&isViewer?"eye":(NAV_ICO[n.k]||"home")} s={24} w={a2(page,n.k)?2:1.8}/>{n.l}{n.k==="approvals"&&((canApprove&&totPend>0)||(isViewer&&allPendCount>0))&&<div style={S.dot}/>}{n.k==="faults"&&pjOverdue.length>0&&<div style={S.dot}/>}{n.k==="depo"&&criticalCount>0&&<div style={S.dot}/>}</button>))}</div>
+      <div style={S.nav}>{navItems.map(n=>(<button key={n.k} aria-current={a2(page,n.k)?"page":undefined} style={S.navB(a2(page,n.k))} onClick={()=>{setPage(n.k);setSelPerson(null);if(n.k==="faults")setFaultTab("jobs");if(n.k!=="calendar"){setCalMode("view");setCalSel([]);}}}><Ico n={n.k==="approvals"&&isViewer?"eye":n.k==="faults"&&!isAmir?"wrench":(NAV_ICO[n.k]||"home")} s={24} w={a2(page,n.k)?2:1.8}/>{n.l}{n.k==="approvals"&&((canApprove&&totPend>0)||(isViewer&&allPendCount>0))&&<div style={S.dot}/>}{n.k==="faults"&&pjOverdue.length>0&&<div style={S.dot}/>}{n.k==="depo"&&criticalCount>0&&<div style={S.dot}/>}</button>))}</div>
+      {modDuz&&canJobAct&&<IsDuzelt key={modDuz.id} T={aylikT} is={modDuz} kisiler={bProfiles} onKapat={()=>setModDuz(null)} onKaydedildi={()=>{setModDuz(null);fetchPendingJobs();}}/>}
       {renderNewOT()}
       {renderNewFault()}
       {renderFaultDetail()}
@@ -5516,7 +5435,8 @@ function AppInner(){
       {renderDayDetail()}
       {renderAddFMat()}
       {renderMtDone()}
-      {renderPlanEdit()}
+      {modEditPlan&&<PlanDuzenle key={modEditPlan.id} T={aylikT} plan={modEditPlan} isGunu={isWorkday} onKapat={()=>setModEditPlan(null)} onKaydedildi={()=>{setModEditPlan(null);setBakimTik(t=>t+1);fetchMaintPlans();}}/>}
+      {modForm&&!isAmir&&<CihazFormlari key={modForm.plan.id+modForm.donem} T={aylikT} plan={modForm.plan} donem={modForm.donem} ben={profile?.id} yonetir={canJobAct} kisiler={profiles} onKapat={()=>setModForm(null)} onDegisti={()=>{setBakimTik(t=>t+1);fetchMaintLogs();}} onPlan={()=>{setModEditPlan(modForm.plan);setModForm(null);}}/>}
       {renderPlanNew()}
       {renderNightPick()}
       {renderAssignPick()}
