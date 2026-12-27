@@ -26,7 +26,8 @@ export default defineConfig({
         ]
       },
       injectManifest: {
-        globPatterns: ['**/*.{js,css,html,png,svg,ico}']
+        globPatterns: ['**/*.{js,css,html,png,svg,ico}'],
+        globIgnores: ['**/node_modules/**', 'assets/pptxgen*.js', 'assets/jszip*.js'] // sunum aracı büyük: yalnız sunum oluşturulurken iner
       }
     })
   ]
