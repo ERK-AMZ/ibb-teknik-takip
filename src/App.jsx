@@ -5,7 +5,7 @@ import { supabase, signIn, signOut, getProfiles, createOvertime, updateOvertime,
 const toArr=(v)=>{if(Array.isArray(v))return v;if(v&&typeof v==='object'&&Array.isArray(v.data))return v.data;return[];};
 // === Önbellek (stale-while-revalidate): açılışta anında veri, arkada tazeleme ===
 const CACHE_KEY='ibb_cache_v1';
-const APP_VERSION='5.46';
+const APP_VERSION='5.47';
 // v5.46: kapanış açıklaması anlamlı mı — sunucudaki tg_not_gecerli ile aynı kural ("yapıldı", "tamam" gibi boş sözler sayılmaz)
 const kapNotGecerli=s=>{const t=String(s||"").trim();if([...t].length<6)return false;
   return !/^(iş |işlem |arıza |sorun |problem )?(yapıldı|yapılmıştır|bitti|bitmiştir|bitirildi|tamam|tamamdır|tamamlandı|tamamlanmıştır|halledildi|halloldu|hallettim|hallettik|oldu|olmuştur|ok|okey|çözüldü|giderildi|giderilmiştir|kapatıldı|kapandı|telegram'dan kapatıldı)[ .!]*$/.test(t.toLocaleLowerCase("tr-TR"));};
@@ -495,6 +495,12 @@ function AppInner(){
   const[otPayConfirm,setOtPayConfirm]=useState(false);
   const[otPayOne,setOtPayOne]=useState({id:null,h:"",note:""});
   const[otUnpayAsk,setOtUnpayAsk]=useState(null);
+  // v5.47: elle mesai düzeltmesi. adjs null = henüz okunamadı (boş liste ile karışmasın)
+  const[adjs,setAdjs]=useState(null);
+  const[adjErr,setAdjErr]=useState(false);
+  const[adjKim,setAdjKim]=useState(null);   // açık pencere: personel id
+  const[adjF,setAdjF]=useState(null);       // {yon,tur,birim,saat,not,istek}
+  const[adjAsk,setAdjAsk]=useState(null);   // geri alma ikinci dokunuş
   const[selLV,setSelLV]=useState(null);
   const[nobetState,setNobetState]=useState([]); // nöbet devir kayıtları
   const[selDay,setSelDay]=useState(null); // gün detay modalı (kim izinde/nöbette)
@@ -660,6 +666,7 @@ function AppInner(){
 
   const fetchProfiles=useCallback(async()=>{try{const{data}=await supabase.from('profiles').select('*');if(Array.isArray(data))setProfilesState(data);}catch(e){console.error(e);}},[]);
   const fetchOvertimes=useCallback(async()=>{try{const{data}=await supabase.from('overtimes').select('*').order('work_date',{ascending:false});if(Array.isArray(data))setOvertimesState(data);}catch(e){console.error(e);}},[]);
+  const fetchAdjs=useCallback(async()=>{try{const{data,error}=await supabase.from('mesai_duzeltme').select('*').order('created_at',{ascending:false});if(error||!Array.isArray(data))throw error||new Error("boş");setAdjs(data);setAdjErr(false);cacheSave({adjs:data});return data;}catch(e){console.error(e);setAdjErr(true);return null;}},[]);
   const fetchLeaves=useCallback(async()=>{try{const{data}=await supabase.from('leaves').select('*').order('created_at',{ascending:false});if(Array.isArray(data))setLeavesState(data);}catch(e){console.error(e);}},[]);
   const fetchFaults=useCallback(async()=>{try{const{data}=await supabase.from('faults').select('id,title,location,description,detected_date,fault_type,material_needed,status,building_id,created_by,resolved_date,created_at').order('detected_date',{ascending:false});if(Array.isArray(data))setFaults(data);}catch(e){console.error(e);}},[]);
   const fetchFaultServices=useCallback(async()=>{try{const{data}=await supabase.from('fault_services').select('*').order('visit_date',{ascending:false});if(Array.isArray(data))setFaultServices(data);}catch(e){console.error(e);}},[]);
@@ -713,6 +720,7 @@ function AppInner(){
 
   // Silent refresh (no loading screen) for TOKEN_REFRESHED events
   const silentRefresh=useCallback(async(uid)=>{
+    fetchAdjs();
     try{
       const r=await Promise.allSettled([
         supabase.from('profiles').select('*'),supabase.from('overtimes').select('*').order('work_date',{ascending:false}),
@@ -746,6 +754,7 @@ function AppInner(){
       if(cfp){
         setProfilesState(cc.profiles);
         if(Array.isArray(cc.overtimes))setOvertimesState(cc.overtimes);
+        if(Array.isArray(cc.adjs))setAdjs(cc.adjs);
         if(Array.isArray(cc.leaves))setLeavesState(cc.leaves);
         if(Array.isArray(cc.buildings))setBuildings(cc.buildings);
         if(Array.isArray(cc.faults))setFaults(cc.faults);
@@ -767,6 +776,7 @@ function AppInner(){
       }
     }
     const safetyTimer=setTimeout(()=>{setLoading(false);loadingRef.current=false;},15000);
+    const adjP=fetchAdjs(); // bakiye bununla tamamlanır: ekran açılmadan beklenir
     // Start BOTH groups simultaneously (before try block for correct scoping)
     const criticalP=Promise.allSettled([
       supabase.from('profiles').select('*'),
@@ -782,7 +792,7 @@ function AppInner(){
       supabase.from('nobet_devir').select('*')
     ]);
     try{
-      const r1=await criticalP;
+      const r1=await criticalP;await adjP;
       const profs=toArr(r1[0].status==="fulfilled"?r1[0].value:null);
       setProfilesState(profs);
       setOvertimesState(toArr(r1[1].status==="fulfilled"?r1[1].value:null));
@@ -908,16 +918,23 @@ function AppInner(){
   const bStockMovements=useMemo(()=>stockMovements.filter(mv=>{const mat=materialMap.get(mv.material_id);return !selBuilding||mat?.building_id===selBuilding;}),[stockMovements,materialMap,selBuilding]);
   const curBuildingName=useMemo(()=>buildings.find(b=>b.id===selBuilding)?.short_name||"",[buildings,selBuilding]);
 
+  // v5.47: kişi başına elle düzeltme toplamı (geri alınan sayılmaz). lh: izin etkisi, ot: çalışılan etkisi, pOT/pLH: ücreti ödenen
+  const adjMap=useMemo(()=>{const m=new Map();const yr=String(new Date().getFullYear());(adjs||[]).forEach(a=>{if(a.geri_at)return;
+    const x=m.get(a.personnel_id)||{lh:0,ot:0,otYil:0,pOT:0,pLH:0};const ms=Number(a.mesai_saat||0),iz=Number(a.izin_saat||0);x.lh+=iz;
+    if(a.tur==="odendi"){x.pOT-=ms;x.pLH-=iz;}else{x.ot+=ms;if(String(a.created_at||"").startsWith(yr))x.otYil+=ms;}
+    m.set(a.personnel_id,x);});return m;},[adjs]);
+  const adjOf=pid=>adjMap.get(pid)||{lh:0,ot:0,otYil:0,pOT:0,pLH:0};
+  const yuv1=x=>Math.round(x*10)/10;
   function getU(id){return profileMap.get(id);}
   // Building-scoped helpers (for dashboard/approvals - shows selected building's data)
   const isOTLeave=(l)=>!l.leave_source||l.leave_source==="overtime";
   const isAnnualLeave=(l)=>l.leave_source==="annual";
-  function totLH(pid){return Math.round(bOvertimes.filter(o=>o.personnel_id===pid&&o.status==="approved").reduce((s,o)=>s+effLH(o),0)*10)/10;}
-  function paidLH(pid){return Math.round(bOvertimes.filter(o=>o.personnel_id===pid&&o.status==="approved").reduce((s,o)=>s+Number(o.paid_leave_hours||0),0)*10)/10;}
-  function paidOTH(pid){return Math.round(bOvertimes.filter(o=>o.personnel_id===pid&&o.status==="approved").reduce((s,o)=>s+Number(o.paid_hours||0),0)*10)/10;}
+  function totLH(pid){return yuv1(bOvertimes.filter(o=>o.personnel_id===pid&&o.status==="approved").reduce((s,o)=>s+effLH(o),0)+adjOf(pid).lh);}
+  function paidLH(pid){return yuv1(bOvertimes.filter(o=>o.personnel_id===pid&&o.status==="approved").reduce((s,o)=>s+Number(o.paid_leave_hours||0),0)+adjOf(pid).pLH);}
+  function paidOTH(pid){return yuv1(bOvertimes.filter(o=>o.personnel_id===pid&&o.status==="approved").reduce((s,o)=>s+Number(o.paid_hours||0),0)+adjOf(pid).pOT);}
   function totUsedLV(pid){return bLeaves.filter(l=>l.personnel_id===pid&&isOTLeave(l)&&["approved","pending_chef","pending_manager"].includes(l.status)).reduce((s,l)=>s+(l.total_hours||0),0);}
   function remHours(pid){return Math.round((totLH(pid)-totUsedLV(pid))*10)/10;}
-  function totOTH(pid){return bOvertimes.filter(o=>o.personnel_id===pid&&o.status==="approved").reduce((s,o)=>s+Number(o.hours||0),0);}
+  function totOTH(pid){return yuv1(bOvertimes.filter(o=>o.personnel_id===pid&&o.status==="approved").reduce((s,o)=>s+Number(o.hours||0),0)+adjOf(pid).ot);}
   function remDays(pid){return Math.round((remHours(pid)/8)*10)/10;}
   function debtDays(pid){const r=remDays(pid);return r<0?Math.abs(r):0;}
   function pendCount(pid){return bOvertimes.filter(o=>o.personnel_id===pid&&["pending_chef","pending_manager"].includes(o.status)).length+bLeaves.filter(l=>l.personnel_id===pid&&["pending_chef","pending_manager"].includes(l.status)).length;}
@@ -926,13 +943,13 @@ function AppInner(){
   function annualUsed(pid){return bLeaves.filter(l=>l.personnel_id===pid&&isAnnualLeave(l)&&["approved","pending_chef","pending_manager"].includes(l.status)).reduce((s,l)=>{const d=Array.isArray(l.dates)?l.dates.length:0;return s+d;},0);}
   function annualRemaining(pid){return annualDays(pid)-annualUsed(pid);}
   // Global helpers (for user's own summary - always shows own data regardless of building)
-  function myTotLH(pid){return Math.round(overtimes.filter(o=>o.personnel_id===pid&&o.status==="approved").reduce((s,o)=>s+effLH(o),0)*10)/10;}
-  function myPaidLH(pid){return Math.round(overtimes.filter(o=>o.personnel_id===pid&&o.status==="approved").reduce((s,o)=>s+Number(o.paid_leave_hours||0),0)*10)/10;}
-  function myPaidOTH(pid){return Math.round(overtimes.filter(o=>o.personnel_id===pid&&o.status==="approved").reduce((s,o)=>s+Number(o.paid_hours||0),0)*10)/10;}
+  function myTotLH(pid){return yuv1(overtimes.filter(o=>o.personnel_id===pid&&o.status==="approved").reduce((s,o)=>s+effLH(o),0)+adjOf(pid).lh);}
+  function myPaidLH(pid){return yuv1(overtimes.filter(o=>o.personnel_id===pid&&o.status==="approved").reduce((s,o)=>s+Number(o.paid_leave_hours||0),0)+adjOf(pid).pLH);}
+  function myPaidOTH(pid){return yuv1(overtimes.filter(o=>o.personnel_id===pid&&o.status==="approved").reduce((s,o)=>s+Number(o.paid_hours||0),0)+adjOf(pid).pOT);}
   function myTotUsedLV(pid){return leavesState.filter(l=>l.personnel_id===pid&&isOTLeave(l)&&["approved","pending_chef","pending_manager"].includes(l.status)).reduce((s,l)=>s+(l.total_hours||0),0);}
   function myRemHours(pid){return Math.round((myTotLH(pid)-myTotUsedLV(pid))*10)/10;}
-  function myTotOTH(pid){return overtimes.filter(o=>o.personnel_id===pid&&o.status==="approved").reduce((s,o)=>s+Number(o.hours||0),0);}
-  function yearlyOTH(pid){const yr=String(new Date().getFullYear());return overtimes.filter(o=>o.personnel_id===pid&&o.status==="approved"&&(o.work_date||"").startsWith(yr)).reduce((s,o)=>s+Number(o.hours||0),0);}
+  function myTotOTH(pid){return yuv1(overtimes.filter(o=>o.personnel_id===pid&&o.status==="approved").reduce((s,o)=>s+Number(o.hours||0),0)+adjOf(pid).ot);}
+  function yearlyOTH(pid){const yr=String(new Date().getFullYear());return yuv1(overtimes.filter(o=>o.personnel_id===pid&&o.status==="approved"&&(o.work_date||"").startsWith(yr)).reduce((s,o)=>s+Number(o.hours||0),0)+adjOf(pid).otYil);}
   function yearlyOTPct(pid){return Math.round((yearlyOTH(pid)/YEARLY_OT_LIMIT)*100);}
   function myRemDays(pid){return Math.round((myRemHours(pid)/8)*10)/10;}
   function myDebtDays(pid){const r=myRemDays(pid);return r<0?Math.abs(r):0;}
@@ -1477,6 +1494,35 @@ function AppInner(){
       setOtUnpayAsk(null);
       await otRefresh([o.id]);
       setToast(data?.degisen===0?"Bu kayıt zaten geri alınmış — liste yenilendi":`↩ Ödeme geri alındı — ${data?.izin_saat} sa izin hakkı bakiyeye döndü`);
+    }catch(e){setToast("Hata: "+(e?.message||""));}
+    setSubmitting(false);
+  }
+  // ═══ v5.47 Mesai artır / düşür (admin): kişi bazında tek hareket, geri alınabilir ═══
+  const yeniIstek=()=>{try{if(crypto.randomUUID)return crypto.randomUUID();const b=crypto.getRandomValues(new Uint8Array(16));b[6]=b[6]&15|64;b[8]=b[8]&63|128;const h=[...b].map(x=>x.toString(16).padStart(2,"0")).join("");return`${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`;}catch(e){return null;}};
+  const adjBos=()=>({yon:"dus",tur:"",birim:"mesai",saat:"",not:"",notAc:false,istek:yeniIstek()}); // tur boş: "ücretiniz ödendi" haberi seçilmeden gitmez
+  function adjAc(pid){if(!isAdmin)return;setAdjF(adjBos());setAdjAsk(null);setAdjKim(pid);if(adjs===null||adjErr)fetchAdjs();}
+  // Girilen saat → mesai ve izin karşılığı (sunucudaki kuralla aynı: 1 sa mesai = 1,5 sa izin)
+  function adjHesap(f){const t=String(f?.saat??"").trim().replace(",",".");const h=/^\d+(\.\d+)?$/.test(t)?yuv1(Number(t)):NaN;
+    const iz=f?.birim==="izin"?h:Math.round(Math.round(h*10)*1.5)/10; // ondalık kayması olmasın: 12,7 → 19,1
+    return{h,ok:h>0&&h<=400,izin:iz,fark:(f?.yon==="art"?1:-1)*iz};}
+  async function adjKaydet(){
+    const k=getU(adjKim),x=adjHesap(adjF);if(!isAdmin||!k||!x.ok||(adjF.yon!=="art"&&!adjF.tur)||submitting)return;
+    setSubmitting(true);
+    try{
+      const{data,error}=await supabase.rpc("mesai_duzelt",{p_kisi:adjKim,p_saat:(adjF.yon==="art"?1:-1)*x.h,p_birim:adjF.birim,p_tur:adjF.yon==="art"?"duzeltme":adjF.tur,p_neden:adjF.not.trim()||null,p_istek:adjF.istek});
+      if(error)throw error;
+      await fetchAdjs();
+      setAdjF(f=>({...adjBos(),yon:f.yon}));
+      setToast(`✓ ${k.full_name}: ${fNum(Math.abs(data?.izin_saat??x.izin))} sa izin ${adjF.yon==="art"?"eklendi":"düştü"}. Kalan ${fNum(data?.sonra)} sa`);
+    }catch(e){setToast("Kaydedilmedi: "+(e?.message||"bağlantı hatası"));} // saat ve istek no durur: tekrar basılırsa iki kez yazılmaz
+    setSubmitting(false);
+  }
+  async function adjGeri(a){
+    if(!isAdmin||submitting)return;
+    if(adjAsk!==a.id){setAdjAsk(a.id);return;}
+    setSubmitting(true);
+    try{const{data,error}=await supabase.rpc("mesai_duzeltme_geri",{p_id:a.id});if(error)throw error;
+      setAdjAsk(null);await fetchAdjs();setToast(`↩ Geri alındı. Kalan ${fNum(data?.sonra)} sa`);
     }catch(e){setToast("Hata: "+(e?.message||""));}
     setSubmitting(false);
   }
@@ -2150,7 +2196,7 @@ function AppInner(){
   // v5.39: "Otomatik" seçiliyken sıradaki kişi tahmini (kesin seçimi sunucu yapar: job_pick)
   const otoAday=(crew,gece)=>{
     const bugun=todayStr();
-    const uygun=crew.filter(u=>u.active&&u.user_role!=="admin"&&u.user_role!=="amir"&&(gece||u.user_role!=="chef")
+    const uygun=crew.filter(u=>u.active&&u.user_role!=="admin"&&u.user_role!=="amir"&&(gece||u.user_role!=="chef"||!!u.job_manager)
       &&!attendance.some(a=>a.personnel_id===u.id&&a.status==="absent"&&String(a.att_date)===bugun&&(a.shift||"day")===(gece?"night":"day"))
       &&!leavesState.some(l=>l.personnel_id===u.id&&l.status==="approved"&&l.leave_type!=="hourly"&&Array.isArray(l.dates)&&l.dates.includes(bugun)));
     if(uygun.length===0)return null;
@@ -2186,6 +2232,9 @@ function AppInner(){
     {const od=overtimes.filter(o=>o.personnel_id===profile.id&&Number(o.paid_hours)>0&&o.paid_at&&o.paid_at>sevenDaysAgo);
       if(od.length>0){const lh=Math.round(od.reduce((t,o)=>t+Number(o.paid_leave_hours||0),0)*10)/10;
         notifs.push({id:"otpaid",type:"info",icon:"💵",text:`${od.length} mesainin ücreti ödendi — izin hakkından ${lh} sa düşüldü`,time:od.reduce((m,o)=>o.paid_at>m?o.paid_at:m,"")});}}
+    // Elle düzeltilen mesaim (son 7 gün)
+    (adjs||[]).filter(a=>a.personnel_id===profile.id&&!a.geri_at&&new Date(a.created_at).toISOString()>sevenDaysAgo).forEach(a=>{const iz=Number(a.izin_saat||0);
+      notifs.push({id:"adj-"+a.id,type:iz<0?"warning":"success",icon:"⚖️",text:`${a.neden}: ${fNum(Math.abs(iz))} sa mesai izni ${iz<0?"düşüldü":"eklendi"}`,time:new Date(a.created_at).toISOString()});});
     // Pending approvals (chef/admin)
     if(isChef||isAdmin){
       const pc=pendOTs.length+pendLVs.length;
@@ -2216,7 +2265,7 @@ function AppInner(){
     notifTimes.current=yeni;
     // Sort by time desc
     return notifs.sort((a,b)=>(b.time||"").localeCompare(a.time||""));
-  },[profile,leavesState,overtimes,pendOTs,pendLVs,bMaterials,isChef,isAdmin,mtOverdue,mtOpenThisMonth,pjMine,fmWaitingFaults,fmRequested,revDue,revDueAll,shToday,profileMap,myOpenFlags,myClosedFlags,mgrOpenCount,mgrFlags,jobAcilBekleyen,pjOverdue]);
+  },[profile,leavesState,overtimes,adjs,pendOTs,pendLVs,bMaterials,isChef,isAdmin,mtOverdue,mtOpenThisMonth,pjMine,fmWaitingFaults,fmRequested,revDue,revDueAll,shToday,profileMap,myOpenFlags,myClosedFlags,mgrOpenCount,mgrFlags,jobAcilBekleyen,pjOverdue]);
 
   const unreadNotifs=useMemo(()=>{
     try{const lastSeen=localStorage.getItem("notif_seen")||"";return notifications.filter(n=>n.time>lastSeen).length;}catch(e){return notifications.length;}
@@ -2231,7 +2280,7 @@ function AppInner(){
     try{const ac=!!document.querySelector("[data-geri]")||(!!session&&!!profile&&page!==anaSayfa);
       const bizde=!!(window.history.state&&window.history.state.ibbGeri);
       if(ac&&!bizde)window.history.pushState({ibbGeri:1},"");
-      else if(!ac&&bizde){geriYut.current++;window.history.back();}
+      else if(!ac&&bizde&&geriYut.current===0){geriYut.current++;window.history.back();} // v5.47: geri dönüş sürerken ikinci kez çağrılırsa uygulamadan çıkıyordu
     }catch(e){}
   });
   useEffect(()=>{
@@ -2239,7 +2288,7 @@ function AppInner(){
       if(geriYut.current>0){geriYut.current--;setGeriTik(t=>t+1);return;}
       try{const els=[...document.querySelectorAll("[data-geri]")];
         if(els.length){let ust=els[0],uz=-1;els.forEach(el=>{const z=Number(window.getComputedStyle(el).zIndex)||0;if(z>=uz){uz=z;ust=el;}});ust.click();}
-        else if(page!==anaSayfa)setPage(anaSayfa);
+        else if(page!==anaSayfa)setPage(page==="otpay"?"otadj":page==="otadj"?"admin":anaSayfa);
       }catch(e){}
       setGeriTik(t=>t+1);
     };
@@ -2327,13 +2376,14 @@ function AppInner(){
       <div style={{...S.crd,cursor:"default"}}>
         <div style={S.row}><div style={S.av(C.accentD,50)}>{ini(p.full_name)}</div><div><div style={{fontSize:16,fontWeight:700}}>{p.full_name}</div><div style={{fontSize:12,color:C.dim}}>{p.role}{p.night_shift?" 🌙":""}</div></div></div>
         <div style={S.stB}>
-          <div style={S.st(C.accentD)}><div style={{fontSize:16,fontWeight:800,color:C.accent}}>{tOT}<span style={UN}>sa</span></div><div style={{fontSize:9,color:C.dim}}>Çalışılan</div></div>
-          <div style={S.st(C.purpleD)}><div style={{fontSize:16,fontWeight:800,color:C.purple}}>{tLHV}<span style={UN}>sa</span></div><div style={{fontSize:9,color:C.dim}}>İzin Hakkı</div></div>
+          <div style={S.st(C.accentD)}><div style={{fontSize:16,fontWeight:800,color:C.accent}}>{fNum(tOT)}<span style={UN}>sa</span></div><div style={{fontSize:9,color:C.dim}}>Çalışılan</div></div>
+          <div style={S.st(C.purpleD)}><div style={{fontSize:16,fontWeight:800,color:C.purple}}>{fNum(tLHV)}<span style={UN}>sa</span></div><div style={{fontSize:9,color:C.dim}}>İzin Hakkı</div></div>
           <div style={S.st(C.greenD)}><div style={{fontSize:16,fontWeight:800,color:C.green}}>{uH}<span style={UN}>sa</span></div><div style={{fontSize:9,color:C.dim}}>Kullanılan</div></div>
-          <div style={S.st(rH<0?C.redD:C.bg)}><div style={{fontSize:16,fontWeight:800,color:rH<0?C.red:C.text}}>{rH}<span style={UN}>sa</span></div><div style={{fontSize:9,color:C.dim}}>{rH<0?"BORÇ":"Kalan"}</div></div>
+          <div style={S.st(rH<0?C.redD:C.bg)}><div style={{fontSize:16,fontWeight:800,color:rH<0?C.red:C.text}}>{fNum(rH)}<span style={UN}>sa</span></div><div style={{fontSize:9,color:C.dim}}>{rH<0?"BORÇ":"Kalan"}</div></div>
         </div>
         {debt>0&&<div style={{marginTop:8,background:C.redD,borderRadius:8,padding:"6px 10px",textAlign:"center"}}><span style={{fontSize:12,color:C.red,fontWeight:700}}>⚠ {debt} gün mesai borcu var</span></div>}
-        {paidLH(p.id)>0&&<div style={{marginTop:8,fontSize:11,color:C.dim,textAlign:"center"}}>💵 Ücreti ödenen mesai: {paidOTH(p.id)} sa → izin hakkından {paidLH(p.id)} sa düşüldü</div>}
+        {paidLH(p.id)>0&&<div style={{marginTop:8,fontSize:12,color:C.dim,textAlign:"center"}}>💵 Ücreti ödenen mesai: {fNum(paidOTH(p.id))} sa → izin hakkından {fNum(paidLH(p.id))} sa düşüldü</div>}
+        {isAdmin&&<button style={{...S.btn(C.accentD,C.accent),marginTop:10}} onClick={()=>adjAc(p.id)}>⚖️ Mesaiyi artır / düşür</button>}
         <div style={{marginTop:10,background:"rgba(14,116,144,0.08)",borderRadius:10,padding:12}}>
           <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}>
             <div style={{fontSize:13,fontWeight:700,color:C.teal}}>🌴 Yıllık İzin</div>
@@ -2358,6 +2408,7 @@ function AppInner(){
           })()}
         </div>
       </div>
+      {(()=>{const l=(adjs||[]).filter(a=>a.personnel_id===p.id);return l.length>0&&<><div style={{...S.sec,marginTop:16}}>⚖️ Elle düzeltmeler</div><div style={{...S.crd,cursor:"default",paddingTop:4,paddingBottom:4}}>{l.map(a=>adjSatir(a,false))}</div></>;})()}
       <div style={{...S.sec,marginTop:16}}><span>⏱</span> Mesai ({pOTs.length})</div>
       {pOTs.length===0&&<div style={{...S.emp,padding:20}}>Kayıt yok</div>}
       {pOTs.map(o=>(<div key={o.id} style={S.crd} onClick={()=>setSelOT(o)}><div style={{display:"flex",justifyContent:"space-between"}}><div><div style={{fontSize:13,fontWeight:600}}>{fD(o.work_date)}</div><div style={{fontSize:11,color:C.dim}}>{o.start_time?.slice(0,5)}→{o.end_time?.slice(0,5)}</div></div><div style={{textAlign:"right"}}><div style={{fontSize:16,fontWeight:800,color:C.accent}}>{o.hours} sa<span style={{color:C.purple,fontSize:12}}> → {o.leave_hours} sa</span></div>{Number(o.paid_hours)>0&&<div style={{...S.tag(C.greenD,C.green),marginBottom:4}}>💵 {o.paid_hours} sa ödendi</div>}<div style={S.tag(sColor(o.status)+"22",sColor(o.status))}>{sIcon(o.status)} {sText(o.status)}</div></div></div>{o.description&&<div style={{fontSize:12,color:C.dim,marginTop:6,borderTop:`1px solid ${C.border}`,paddingTop:6}}>{o.description}</div>}</div>))}
@@ -3811,13 +3862,14 @@ function AppInner(){
         <div style={{...S.crd,cursor:"default"}}>
           <div style={S.row}><div style={S.av(C.accentD,50)}>{ini(profile.full_name)}</div><div><div style={{fontSize:16,fontWeight:700}}>{profile.full_name}</div><div style={{fontSize:12,color:C.dim}}>{profile.role}</div></div></div>
           <div style={S.stB}>
-            <div style={S.st(C.accentD)}><div style={{fontSize:16,fontWeight:800,color:C.accent}}>{tOT}<span style={UN}>sa</span></div><div style={{fontSize:9,color:C.dim}}>Çalışılan</div></div>
-            <div style={S.st(C.purpleD)}><div style={{fontSize:16,fontWeight:800,color:C.purple}}>{tLHV}<span style={UN}>sa</span></div><div style={{fontSize:9,color:C.dim}}>Hak (x1.5)</div></div>
+            <div style={S.st(C.accentD)}><div style={{fontSize:16,fontWeight:800,color:C.accent}}>{fNum(tOT)}<span style={UN}>sa</span></div><div style={{fontSize:9,color:C.dim}}>Çalışılan</div></div>
+            <div style={S.st(C.purpleD)}><div style={{fontSize:16,fontWeight:800,color:C.purple}}>{fNum(tLHV)}<span style={UN}>sa</span></div><div style={{fontSize:9,color:C.dim}}>Hak (x1.5)</div></div>
             <div style={S.st(C.greenD)}><div style={{fontSize:16,fontWeight:800,color:C.green}}>{uH}<span style={UN}>sa</span></div><div style={{fontSize:9,color:C.dim}}>Kullanılan</div></div>
-            <div style={S.st(rH<0?C.redD:C.bg)}><div style={{fontSize:16,fontWeight:800,color:rH<0?C.red:C.text}}>{rH}<span style={UN}>sa</span></div><div style={{fontSize:9,color:C.dim}}>{rH<0?"BORÇ":"Kalan"}</div></div>
+            <div style={S.st(rH<0?C.redD:C.bg)}><div style={{fontSize:16,fontWeight:800,color:rH<0?C.red:C.text}}>{fNum(rH)}<span style={UN}>sa</span></div><div style={{fontSize:9,color:C.dim}}>{rH<0?"BORÇ":"Kalan"}</div></div>
           </div>
           {debt>0&&<div style={{marginTop:8,background:C.redD,borderRadius:8,padding:"6px 10px",textAlign:"center"}}><span style={{fontSize:12,color:C.red,fontWeight:700}}>⚠ {debt} gün mesai borcu</span></div>}
-          {myPaidLH(profile.id)>0&&<div style={{marginTop:8,fontSize:11,color:C.dim,textAlign:"center"}}>💵 Ücreti ödenen mesai: {myPaidOTH(profile.id)} sa → izin hakkından {myPaidLH(profile.id)} sa düşüldü</div>}
+          {myPaidLH(profile.id)>0&&<div style={{marginTop:8,fontSize:12,color:C.dim,textAlign:"center"}}>💵 Ücreti ödenen mesai: {fNum(myPaidOTH(profile.id))} sa → izin hakkından {fNum(myPaidLH(profile.id))} sa düşüldü</div>}
+          {(()=>{if(adjs===null&&adjErr)return<div style={{marginTop:8,fontSize:12,color:C.red,textAlign:"center"}}>Mesai düzeltmelerin yüklenemedi; kalan izin eksik olabilir. Sayfayı yenile.</div>;const l=(adjs||[]).filter(a=>a.personnel_id===profile.id&&!a.geri_at).slice(0,3);return l.length>0&&<div style={{marginTop:8}}><div style={{fontSize:12,fontWeight:700,color:C.dim}}>⚖️ Mesai düzeltmelerin</div>{l.map(a=>adjSatir(a,false))}</div>;})()}
         </div>
         {renderMyJobs()}
         {renderMemnun()}
@@ -3870,11 +3922,12 @@ function AppInner(){
       <div style={{...S.crd,cursor:"default",marginBottom:12}}>
         <div style={S.row}><div style={S.av(C.accentD,40)}>{ini(profile.full_name)}</div><div><div style={{fontSize:15,fontWeight:700}}>{profile.full_name}</div><div style={{fontSize:11,color:C.dim}}>{profile.role}</div></div></div>
         <div style={S.stB}>
-          <div style={S.st(C.accentD)}><div style={{fontSize:14,fontWeight:800,color:C.accent}}>{myTOT}<span style={UN}>sa</span></div><div style={{fontSize:9,color:C.dim}}>Mesai</div></div>
-          <div style={S.st(C.purpleD)}><div style={{fontSize:14,fontWeight:800,color:C.purple}}>{myLH}<span style={UN}>sa</span></div><div style={{fontSize:9,color:C.dim}}>Hak</div></div>
+          <div style={S.st(C.accentD)}><div style={{fontSize:14,fontWeight:800,color:C.accent}}>{fNum(myTOT)}<span style={UN}>sa</span></div><div style={{fontSize:9,color:C.dim}}>Mesai</div></div>
+          <div style={S.st(C.purpleD)}><div style={{fontSize:14,fontWeight:800,color:C.purple}}>{fNum(myLH)}<span style={UN}>sa</span></div><div style={{fontSize:9,color:C.dim}}>Hak</div></div>
           <div style={S.st(C.greenD)}><div style={{fontSize:14,fontWeight:800,color:C.green}}>{myUH}<span style={UN}>sa</span></div><div style={{fontSize:9,color:C.dim}}>Kullanılan</div></div>
-          <div style={S.st(myRH<0?C.redD:C.bg)}><div style={{fontSize:14,fontWeight:800,color:myRH<0?C.red:C.text}}>{myRH}<span style={UN}>sa</span></div><div style={{fontSize:9,color:C.dim}}>{myRH<0?"BORÇ":"Kalan"}</div></div>
+          <div style={S.st(myRH<0?C.redD:C.bg)}><div style={{fontSize:14,fontWeight:800,color:myRH<0?C.red:C.text}}>{fNum(myRH)}<span style={UN}>sa</span></div><div style={{fontSize:9,color:C.dim}}>{myRH<0?"BORÇ":"Kalan"}</div></div>
         </div>
+        {(()=>{if(adjs===null&&adjErr)return<div style={{marginTop:8,fontSize:12,color:C.red,textAlign:"center"}}>Mesai düzeltmelerin yüklenemedi; kalan izin eksik olabilir. Sayfayı yenile.</div>;const l=(adjs||[]).filter(a=>a.personnel_id===profile.id&&!a.geri_at).slice(0,3);return l.length>0&&<div style={{marginTop:8}}><div style={{fontSize:12,fontWeight:700,color:C.dim}}>⚖️ Mesai düzeltmelerin</div>{l.map(a=>adjSatir(a,false))}</div>;})()}
         <button style={{...S.btn(C.accent),marginTop:8}} onClick={()=>{setOtForm({date:todayStr(),startTime:"17:00",endTime:"",otType:"evening",desc:""});setOtErrors([]);setModNewOT(true);}}>+ Fazla Mesai Bildir</button>
         <div style={{marginTop:8,background:"rgba(14,116,144,0.08)",borderRadius:8,padding:"8px 12px",display:"flex",justifyContent:"space-between",alignItems:"center"}}>
           <div style={{fontSize:12,fontWeight:600,color:C.teal}}>🌴 Yıllık İzin</div>
@@ -3978,7 +4031,7 @@ function AppInner(){
       {(isChef||isAdmin||isViewer)&&(()=>{
         const td=bugun,dun=shAddDays(bugun,-1);
         // Teyit eden kişi (yoklama sorumlusu) ve yönetici tüm binayı tek listede görür; izleyici/diğer şef departman sekmesine göre
-        const isYokSor=!!devMeta.sor&&devMeta.sor===profile?.id;
+        const isYokSor=!!devMeta.sor&&String(devMeta.sor).split(",").some(x=>x.trim()===profile?.id); // v5.47: birden çok sorumlu (Kadir, Eylem)
         const yokDept=(isYokSor||isAdmin)?null:effDept;
         const deptOK=u=>!yokDept||(u.department||"mekanik")===yokDept;
         const gunSh=shByDate[td]||[],dunSh=shByDate[dun]||[];
@@ -3989,7 +4042,7 @@ function AppInner(){
         // Çizelgeyle artık çelişen (gün içinde vardiyası devredilen / izni sonradan onaylanan) teyitsiz otomatik satır yok sayılır
         const rec=id=>{const r=recRaw(id);if(!r||r.status==null)return null;
           if(r.source==="auto"&&!r.confirmed_at&&(onLeave.has(id)||(planOf(id)&&!["day","weekend_day"].includes(planOf(id)))))return null;return r;};
-        const isPers=u=>u.user_role==="personnel"||u.user_role==="viewer";
+        const isPers=u=>u.user_role==="personnel"||u.user_role==="viewer"||(u.user_role==="chef"&&!!u.job_manager); // v5.47: sahada çalışan şefler (Kadir, Eylem) gündüz listesinde de var
         // Çizelge varsa liste çizelgeden gelir (kadrosu pasif görünen elektrikçiler dahil)
         const attList=bProfiles.filter(u=>(isPers(u)||(u.user_role==="chef"&&planOf(u.id)==="night"))&&deptOK(u)&&(schedIds.size>0?(schedIds.has(u.id)||!!rec(u.id)):u.active));
         // Çizelge dışında kalan aktif personel (yeni başlayan, başka binaya geçmiş ama kaydı duran) ayrıca görünsün
@@ -4014,8 +4067,8 @@ function AppInner(){
         const dPres=dayL.filter(u=>rec(u.id)?.status==="present").length;
         const nPres=nightL.filter(u=>rec(u.id)?.status==="present").length;
         const YOKLAMA_YETKILI={
-          mekanik:["5372cbf9-823a-47fd-8bf5-a78565c31ce3","ba25a89a-060a-4b8d-afdc-7d7c401a316d"], // Eyub + Fatih Sufraci
-          elektrik:["47f4e76b-3a89-4805-816f-b2e1f6e260a1","d0b43af5-cdbe-4ebe-a1f7-6cc6692e8391","ba25a89a-060a-4b8d-afdc-7d7c401a316d"]  // Arif + Muhammed + Fatih (tüm ekibi teyit eder)
+          mekanik:["5372cbf9-823a-47fd-8bf5-a78565c31ce3"], // Eyub (şefler app_meta yoklama_sorumlusu listesinden)
+          elektrik:["47f4e76b-3a89-4805-816f-b2e1f6e260a1","d0b43af5-cdbe-4ebe-a1f7-6cc6692e8391"]  // Arif + Muhammed
         };
         const canMarkU=u=>isYokSor||(YOKLAMA_YETKILI[u.department||"mekanik"]||[]).includes(profile?.id);
         const canMark=isYokSor||(YOKLAMA_YETKILI[yokDept||"mekanik"]||[]).includes(profile?.id);
@@ -4155,14 +4208,13 @@ function AppInner(){
     return(<div>
       <div style={S.sec}><span>⚙️</span> Yönetim</div>
       {(()=>{const ay=(()=>{const x=new Date();x.setDate(1);x.setMonth(x.getMonth()-1);return ymdOf(x).slice(0,7);})();
-        const bek=bOvertimes.filter(o=>o.status==="approved"&&String(o.work_date||"").startsWith(ay)&&!(Number(o.paid_hours)>0)).length;
-        return(<div style={{...S.crd,marginBottom:12}} onClick={()=>{setOtPayMonth(ay);setOtPaySel({});setOtPayConfirm(false);setPage("otpay");}}>
-          <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:10}}>
-            <div style={{flex:1}}><div style={{fontSize:13,fontWeight:800}}>💵 Mesai Ücreti</div>
-              <div style={{fontSize:11,color:C.dim,marginTop:2}}>Bordroda ödenen mesaileri işaretle; izin hakkı bakiyeden düşülür.{bek>0?` Geçen ay ${bek} onaylı mesai işaretlenmedi.`:""}</div></div>
-            <div style={{color:C.accent,fontSize:18}}>›</div>
-          </div>
-        </div>);})()}
+        return(<button style={{...S.crd,marginBottom:12,width:"100%",fontFamily:"inherit",textAlign:"left",color:C.text}} data-mesai-kart="1" onClick={()=>{setOtPayMonth(ay);if(adjErr||adjs===null)fetchAdjs();setPage("otadj");}}>
+          <span style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:10}}>
+            <span style={{flex:1}}><span style={{display:"block",fontSize:15,fontWeight:700}}>⚖️ Mesai artır / düşür</span>
+              <span style={{display:"block",fontSize:12,color:C.dim,marginTop:2}}>Kişiyi seç, saati yaz. Firma mesai ücreti ödediyse izinden buradan düş.</span></span>
+            <span aria-hidden="true" style={{color:C.accent}}><Ico n="chev" s={20}/></span>
+          </span>
+        </button>);})()}
       {shHas&&<div style={{...S.crd,marginBottom:12,cursor:"pointer",
         borderColor:shIssues.length>0?C.orange+"66":C.green+"44",
         background:shIssues.length>0?"rgba(181,71,8,0.06)":"transparent"}}
@@ -4191,18 +4243,19 @@ function AppInner(){
           const ot=Math.round(ayOT.reduce((s,o)=>s+Number(o.hours||0),0)*10)/10;
           const lh=Math.round(ayOT.reduce((s,o)=>s+effLH(o),0)*10)/10;
           const paidH=Math.round(ayOT.reduce((s,o)=>s+Number(o.paid_hours||0),0)*10)/10;
+          const duz=yuv1((adjs||[]).filter(a=>a.personnel_id===p.id&&!a.geri_at&&ymdOf(new Date(a.created_at)).startsWith(yr+"-"+String(mo+1).padStart(2,"0"))).reduce((s,a)=>s+Number(a.izin_saat||0),0));
           const usedLv=leavesState.filter(l=>l.personnel_id===p.id&&isOTLeave(l)&&l.status==="approved"&&(Array.isArray(l.dates)?l.dates:[]).some(d=>d.startsWith(yr+"-"+String(mo+1).padStart(2,"0")))).reduce((s,l)=>{const ds=(Array.isArray(l.dates)?l.dates:[]).filter(d=>d.startsWith(yr+"-"+String(mo+1).padStart(2,"0")));return s+ds.length;},0);
           const annUsed=leavesState.filter(l=>l.personnel_id===p.id&&isAnnualLeave(l)&&l.status==="approved"&&(Array.isArray(l.dates)?l.dates:[]).some(d=>d.startsWith(yr+"-"+String(mo+1).padStart(2,"0")))).reduce((s,l)=>{const ds=(Array.isArray(l.dates)?l.dates:[]).filter(d=>d.startsWith(yr+"-"+String(mo+1).padStart(2,"0")));return s+ds.length;},0);
           const yOT=yearlyOTH(p.id);
-          return{name:p.full_name,role:p.role,ot,lh,paidH,usedLv,annUsed,annTotal:p.annual_leave_days||14,yOT};
+          return{name:p.full_name,role:p.role,ot,lh,paidH,duz,usedLv,annUsed,annTotal:p.annual_leave_days||14,yOT};
         });
         const activeFaultCount=bFaults.filter(f=>f.status==="active").length;
         const resolvedThisMonth=bFaults.filter(f=>f.status==="resolved"&&(f.resolved_date||"").startsWith(yr+"-"+String(mo+1).padStart(2,"0"))).length;
         const w=window.open("","_blank");
         w.document.write(`<html><head><title>Rapor - ${moName}</title><style>body{font-family:Arial;padding:20px;color:#222}table{width:100%;border-collapse:collapse;margin:16px 0}th,td{border:1px solid #ccc;padding:6px 10px;text-align:left;font-size:12px}th{background:#f0f0f0;font-weight:700}.warn{color:red;font-weight:700}h1{font-size:18px}h2{font-size:14px;margin-top:20px;border-bottom:1px solid #ccc;padding-bottom:4px}@media print{body{padding:10px}}</style></head><body>`);
         w.document.write(`<h1>📊 ${curBuildingName} — ${moName} Raporu</h1><p>Oluşturma: ${new Date().toLocaleString("tr-TR")}</p>`);
-        w.document.write(`<h2>👥 Personel Mesai & İzin Özeti</h2><table><tr><th>Personel</th><th>Görev</th><th>Mesai (s)</th><th>Ücreti Ödenen (s)</th><th>İzin Hakkı (s)</th><th>Mesai İzni (g)</th><th>Yıllık İzin (g)</th><th>Yıllık Mesai</th></tr>`);
-        rows.forEach(r=>{w.document.write(`<tr><td>${r.name}</td><td>${r.role}</td><td>${r.ot}</td><td>${r.paidH}</td><td>${r.lh}</td><td>${r.usedLv}</td><td>${r.annUsed}/${r.annTotal}</td><td ${r.yOT>YEARLY_OT_LIMIT*0.9?"class=warn":""}>${r.yOT}/${YEARLY_OT_LIMIT} sa</td></tr>`);});
+        w.document.write(`<h2>👥 Personel Mesai & İzin Özeti</h2><table><tr><th>Personel</th><th>Görev</th><th>Mesai (s)</th><th>Ücreti Ödenen (s)</th><th>İzin Hakkı (s)</th><th>Bu Ay Elle Düzeltme (izin s)</th><th>Mesai İzni (g)</th><th>Yıllık İzin (g)</th><th>Yıllık Mesai</th></tr>`);
+        rows.forEach(r=>{w.document.write(`<tr><td>${r.name}</td><td>${r.role}</td><td>${r.ot}</td><td>${r.paidH}</td><td>${r.lh}</td><td>${r.duz>0?"+":""}${r.duz}</td><td>${r.usedLv}</td><td>${r.annUsed}/${r.annTotal}</td><td ${r.yOT>YEARLY_OT_LIMIT*0.9?"class=warn":""}>${r.yOT}/${YEARLY_OT_LIMIT} sa</td></tr>`);});
         w.document.write(`</table>`);
         w.document.write(`<h2>🔧 Arıza Durumu</h2><p>Aktif: <strong>${activeFaultCount}</strong> | Bu ay çözülen: <strong>${resolvedThisMonth}</strong></p>`);
         if(lowStockMats.length>0){w.document.write(`<h2>📦 Eksik Malzemeler (${lowStockMats.length})</h2><table><tr><th>Malzeme</th><th>Kategori</th><th>Mevcut</th><th>Minimum</th></tr>`);lowStockMats.forEach(m=>{w.document.write(`<tr><td>${m.name}</td><td>${m.category}</td><td>${m.current_stock} ${m.unit}</td><td>${m.min_stock}</td></tr>`);});w.document.write(`</table>`);}
@@ -4650,7 +4703,7 @@ function AppInner(){
     const secTum=(os,on)=>{setOtPayConfirm(false);setOtPaySel(st=>{const n={...st};os.forEach(o=>{if(on){if(n[o.id]===undefined)n[o.id]=String(o.hours);}else delete n[o.id];});return n;});};
     const etki=groups.map(g=>({...g,d:Math.round(g.os.filter(secOn).reduce((t,o)=>t+(lhOf(o)||0),0)*10)/10,once:remHours(g.pid)})).filter(g=>g.d>0);
     return(<div style={{paddingBottom:secili.length>0?(otPayConfirm?`calc(150px + min(40vh, ${etki.length*22}px))`:180):0}}>
-      <button style={S.back} onClick={()=>setPage("admin")}>&#8592; Yönetim</button>
+      <button style={S.back} onClick={()=>setPage("otadj")}>&#8592; Mesai artır / düşür</button>
       <div style={S.sec}><span>💵</span> Mesai Ücreti</div>
       <div style={{fontSize:12,color:C.dim,marginBottom:10}}>Bordroda ücreti ödenen mesaileri seç. Ödenen saatin izin karşılığı (×1,5) bakiyeden düşülür, personele bildirim gider. Kısmi ödemede saati düzelt.</div>
       <div style={{...S.crd,cursor:"default",display:"flex",alignItems:"center",justifyContent:"space-between",gap:8}}>
@@ -4703,6 +4756,95 @@ function AppInner(){
         </div>
       </div>}
     </div>);
+  };
+
+  // Düzeltme satırı: tarih, neden, saat; yönetici geri alabilir
+  const adjSatir=(a,geri)=>{const ms=Number(a.mesai_saat||0),iz=Number(a.izin_saat||0),im=x=>(x<0?"−":"+")+fNum(Math.abs(x));const by=getU(a.created_by);
+    return(<div key={a.id} style={{display:"flex",alignItems:"center",gap:10,padding:"9px 0",borderTop:`1px solid ${C.border}`,opacity:a.geri_at?0.6:1}}>
+      <div style={{flex:1,minWidth:0}}>
+        <div style={{fontSize:13,fontWeight:600,textDecoration:a.geri_at?"line-through":"none"}}>{a.tur==="odendi"?"💵 ":""}{a.neden}</div>
+        <div style={{fontSize:11,color:C.dim}}>{fDS(ymdOf(new Date(a.created_at)))}{by?` · ${by.full_name}`:""}{a.geri_at?` · geri alındı ${fDS(ymdOf(new Date(a.geri_at)))}`:""}</div>
+      </div>
+      <div style={{textAlign:"right",whiteSpace:"nowrap",textDecoration:a.geri_at?"line-through":"none"}}>
+        {ms!==0&&<div style={{fontSize:14,fontWeight:800,color:ms<0?C.red:C.green}}>{im(ms)} sa mesai</div>}
+        <div style={{fontSize:ms!==0?11:14,fontWeight:ms!==0?600:800,color:ms!==0?C.dim:iz<0?C.red:C.green}}>{im(iz)} sa izin</div>
+      </div>
+      {geri&&!a.geri_at&&<button style={{...S.btnS(adjAsk===a.id?C.orange:C.bg,adjAsk===a.id?"#fff":C.orange),minHeight:44}} disabled={submitting} onClick={()=>adjGeri(a)}>{adjAsk===a.id?"Emin misin?":"Geri al"}</button>}
+    </div>);};
+
+  // Mesai artır / düşür: kişi listesi (admin)
+  const renderAdj=()=>{
+    if(!isAdmin)return<div style={S.emp}>Erişim yok</div>;
+    const list=bProfiles.filter(u=>u.active&&!["admin","amir"].includes(u.user_role)).sort((a,b)=>(a.full_name||"").localeCompare(b.full_name||"","tr"));
+    return(<div>
+      <button style={S.back} onClick={()=>setPage("admin")}>&#8592; Yönetim</button>
+      <div style={S.sec}>⚖️ Mesai artır / düşür</div>
+      <div style={{fontSize:13,color:C.dim,marginTop:-6,marginBottom:12}}>Kişiye dokun, saati yaz, kaydet. Sağdaki sayı kalan mesai izni.</div>
+      {(adjErr||adjs===null)&&<div style={{...S.errBox,fontSize:13,color:C.red}}>Düzeltmeler yüklenemedi; bakiyeler eksik olabilir. <button style={{...S.btnS(C.card,C.red),marginLeft:6}} onClick={()=>fetchAdjs()}>Tekrar dene</button></div>}
+      {list.map((u,i)=>{const r=remHours(u.id);return(
+        <button key={u.id} onClick={()=>adjAc(u.id)} style={{...S.crd,width:"100%",fontFamily:"inherit",textAlign:"left",color:C.text,display:"flex",alignItems:"center",gap:12,minHeight:64}}>
+          <span style={S.av(getAv(i))}>{ini(u.full_name)}</span>
+          <span style={{flex:1,minWidth:0}}><span style={{display:"block",fontSize:15,fontWeight:600}}>{u.full_name}</span><span style={{display:"block",fontSize:12,color:C.dim}}>{u.role}</span></span>
+          <span style={{textAlign:"right",whiteSpace:"nowrap"}}><span style={{display:"block",fontSize:16,fontWeight:800,color:r<0?C.red:C.text}}>{fNum(r)} sa</span><span style={{display:"block",fontSize:11,color:r<0?C.red:C.dim}}>{r<0?"borç":`${fNum(r/8)} gün`}</span></span>
+          <span aria-hidden="true" style={{color:C.muted}}><Ico n="chev" s={18}/></span>
+        </button>);})}
+      {list.length===0&&<div style={S.emp}>Personel yok</div>}
+      <button style={{...S.btn(C.card,C.dim),border:`1px solid ${C.border}`,fontSize:13}} onClick={()=>{setOtPaySel({});setOtPayConfirm(false);setPage("otpay");}}>Tek tek kayıt işaretle (💵 Mesai Ücreti)</button>
+    </div>);
+  };
+
+  const renderAdjSheet=()=>{
+    const u=adjKim&&isAdmin?getU(adjKim):null;if(!u||!adjF)return null;
+    const once=remHours(u.id),x=adjHesap(adjF),sonra=yuv1(once+(x.ok?x.fark:0)),art=adjF.yon==="art",mesai=adjF.birim==="mesai";
+    const hazir=adjs!==null&&!adjErr;
+    const mine=(adjs||[]).filter(a=>a.personnel_id===u.id).slice(0,6);
+    const sec=(on,renk,bg)=>({flex:1,minHeight:48,borderRadius:12,border:`2px solid ${on?renk:C.border}`,background:on?bg:C.card,color:on?renk:C.dim,fontSize:15,fontWeight:700,fontFamily:"inherit",cursor:"pointer",WebkitAppearance:"none"});
+    const cip=on=>({minHeight:40,padding:"0 14px",borderRadius:999,border:`1px solid ${on?C.accent:C.border}`,background:on?C.accentD:C.card,color:on?C.accent:C.dim,fontSize:13,fontWeight:600,fontFamily:"inherit",cursor:"pointer",WebkitAppearance:"none"});
+    const aylar=[2,1,0].map(k=>{const d=new Date();d.setDate(1);d.setMonth(d.getMonth()-k);return MONTHS[d.getMonth()];});
+    const adim=d=>{const h=x.h>0?x.h:0;setAdjF(f=>({...f,saat:fNum(Math.min(400,Math.max(0,h+d))).replace(/\./g,"")}));};
+    const kapat=()=>{if(!submitting){setAdjKim(null);setAdjF(null);setAdjAsk(null);}};
+    const hataliSaat=String(adjF.saat).trim()!==""&&!x.ok;
+    const kayit=x.ok&&hazir&&(art||!!adjF.tur);
+    const bag={minHeight:44,padding:"0 2px",background:"none",border:"none",color:C.accent,fontSize:13,fontWeight:600,fontFamily:"inherit",cursor:"pointer",textDecoration:"underline",textUnderlineOffset:3,WebkitAppearance:"none"};
+    return(<div data-geri="1" style={S.mod} onClick={kapat}><div role="dialog" aria-label={`${u.full_name} mesai düzeltme`} style={{...S.modC,maxHeight:"92"+VH}} onClick={e=>e.stopPropagation()}>
+      <div style={S.modH}/>
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",gap:12,marginBottom:12}}>
+        <div style={{minWidth:0}}><div style={{fontSize:17,fontWeight:700}}>{u.full_name}</div>
+          {paidOTH(u.id)>0&&<div style={{fontSize:12,color:C.dim,marginTop:2}}>💵 Ödenmiş sayılan: {fNum(paidOTH(u.id))} sa mesai ({fNum(paidLH(u.id))} sa izin düşüldü)</div>}</div>
+        <div style={{textAlign:"right",whiteSpace:"nowrap"}}><div style={{fontSize:20,fontWeight:800,color:once<0?C.red:C.text}}>{fNum(once)} sa</div><div style={{fontSize:11,color:C.dim}}>{once<0?"borç":"kalan izin"}</div></div>
+      </div>
+      {!hazir&&<div style={{...S.errBox,fontSize:13,color:C.red}}>Düzeltmeler yüklenemedi, bakiye eksik olabilir. <button style={{...S.btnS(C.card,C.red),marginLeft:6}} onClick={()=>fetchAdjs()}>Tekrar dene</button></div>}
+      <div style={{display:"flex",gap:8,marginBottom:12}}>
+        <button aria-pressed={!art} style={sec(!art,C.red,C.redD)} onClick={()=>setAdjF(f=>({...f,yon:"dus"}))}>− Düşür</button>
+        <button aria-pressed={art} style={sec(art,C.green,C.greenD)} onClick={()=>setAdjF(f=>({...f,yon:"art",not:/ bordrosu$/.test(f.not)?"":f.not}))}>+ Artır</button>
+      </div>
+      {!art&&<><div style={S.lbl}>Neden?</div><div style={{display:"flex",gap:6,flexWrap:"wrap",marginBottom:12}}>
+        <button aria-pressed={adjF.tur==="odendi"} style={cip(adjF.tur==="odendi")} onClick={()=>setAdjF(f=>({...f,tur:"odendi"}))}>💵 Firma ücretini ödedi</button>
+        <button aria-pressed={adjF.tur==="duzeltme"} style={cip(adjF.tur==="duzeltme")} onClick={()=>setAdjF(f=>({...f,tur:"duzeltme",not:/ bordrosu$/.test(f.not)?"":f.not}))}>✏️ Fazla yazılmış</button>
+        {adjF.tur==="odendi"&&<div style={{display:"flex",gap:6,alignItems:"center",width:"100%"}}><span style={{fontSize:12,color:C.dim}}>Hangi bordro?</span>{aylar.map(a=>{const t=`${a} bordrosu`;return<button key={a} aria-pressed={adjF.not===t} style={cip(adjF.not===t)} onClick={()=>setAdjF(f=>({...f,not:f.not===t?"":t}))}>{a}</button>;})}</div>}
+      </div></>}
+      <label htmlFor="adj-saat" style={S.lbl}>Kaç saat {mesai?"mesai":"izin"}?</label>
+      <div style={{display:"flex",gap:8,alignItems:"center"}}>
+        <button aria-label="Bir saat azalt" style={{...S.btnS(C.bg,C.text),width:48,minHeight:48,fontSize:22}} onClick={()=>adim(-1)}>−</button>
+        <input id="adj-saat" type="text" inputMode="decimal" autoComplete="off" value={adjF.saat} onChange={e=>setAdjF({...adjF,saat:e.target.value})} placeholder="0" style={{...S.inp,flex:1,minWidth:0,marginBottom:0,textAlign:"center",fontSize:24,fontWeight:800,borderColor:hataliSaat?C.red:"#D0D5DD"}}/>
+        <button aria-label="Bir saat artır" style={{...S.btnS(C.bg,C.text),width:48,minHeight:48,fontSize:22}} onClick={()=>adim(1)}>+</button>
+      </div>
+      {hataliSaat&&<div role="alert" style={{fontSize:12,color:C.red,marginTop:6}}>{x.h>400?"Tek seferde en çok 400 saat.":"Saati sayıyla yaz, örneğin 28 ya da 12,5."}</div>}
+      <div style={{display:"flex",justifyContent:"space-between",gap:8,marginBottom:4}}>
+        <button style={bag} onClick={()=>setAdjF(f=>({...f,birim:mesai?"izin":"mesai"}))}>{mesai?"İzin saatiyle gir":"Mesai saatiyle gir (×1,5)"}</button>
+        {!adjF.notAc&&<button style={bag} onClick={()=>setAdjF(f=>({...f,notAc:true}))}>Not ekle</button>}
+      </div>
+      {adjF.notAc&&<input aria-label="Not" style={S.inp} maxLength={160} placeholder="Kişinin de göreceği kısa not" value={adjF.not} onChange={e=>setAdjF({...adjF,not:e.target.value})}/>}
+      <div style={{background:x.ok&&sonra<0?C.redD:C.bg,borderRadius:12,padding:"10px 12px",marginBottom:4}} aria-live="polite">
+        {x.ok?<><div style={{fontSize:13,color:C.dim}}>{mesai?`${fNum(x.h)} sa mesai = ${fNum(x.izin)} sa izin ${art?"eklenir":"düşer"}`:`${fNum(x.h)} sa izin ${art?"eklenir":"düşer"}`}</div>
+          <div style={{fontSize:16,fontWeight:800,color:sonra<0?C.red:C.text,marginTop:2}}>Kalan izin: {fNum(once)} sa → {fNum(sonra)} sa{sonra<0?` (${fNum(Math.abs(sonra)/8)} gün borç)`:` (${fNum(sonra/8)} gün)`}</div></>
+          :<div style={{fontSize:13,color:C.dim}}>Saati yazınca yeni bakiye burada görünür.</div>}
+      </div>
+      <button data-kaydet="1" style={{...S.btn(kayit?(art?C.green:C.red):C.border,kayit?"#fff":C.dim),opacity:submitting?0.6:1}} disabled={!kayit||submitting} onClick={adjKaydet}>{submitting?"Kaydediliyor...":!x.ok?"Saati yaz":!art&&!adjF.tur?"Nedenini seç":`${fNum(x.h)} saat ${mesai?"mesai":"izin"} ${art?"ekle":"düş"}`}</button>
+      <div style={{fontSize:12,color:C.dim,textAlign:"center",marginTop:6}}>Kişiye bildirim gider. Yanlışsa aşağıdan geri alırsın.</div>
+      {mine.length>0&&<div style={{marginTop:16}}><div style={{fontSize:13,fontWeight:700,marginBottom:4}}>Önceki düzeltmeler</div>{mine.map(a=>adjSatir(a,true))}</div>}
+      <button style={S.btn(C.border,C.text)} onClick={kapat}>Kapat</button>
+    </div></div>);
   };
 
   const renderOTDetail=()=>{
@@ -5292,7 +5434,7 @@ function AppInner(){
   }
   const otWarnBox=(o,mb=8)=>{const w=otWarn(o);if(!w.length)return null;return(<div style={{background:C.redD,border:`1px solid ${C.red}33`,borderRadius:10,padding:"8px 10px",marginBottom:mb}}><div style={{fontSize:12,fontWeight:700,color:C.red}}>Kontrol et: {w.join(" · ")}</div></div>);};
   const navItems=isAmir?[{k:"faults",i:"🔧",l:"Arızalar"}]:isAdmin?[{k:"dashboard",i:"📊",l:"Özet"},{k:"faults",i:"🔧",l:"Arızalar"},{k:"depo",i:"📦",l:"Depo"},{k:"calendar",i:"📅",l:"Takvim"},{k:"approvals",i:"✅",l:"Onaylar"},{k:"admin",i:"⚙️",l:"Yönetim"}]:(isChef||isViewer)?[{k:"dashboard",i:"📊",l:"Özet"},{k:"faults",i:"🔧",l:"Arızalar"},{k:"depo",i:"📦",l:"Depo"},{k:"calendar",i:"📅",l:"Takvim"},{k:"approvals",i:isViewer?"👁":"✅",l:isViewer?"Takip":"Onaylar"}]:[{k:"dashboard",i:"📊",l:"Özet"},{k:"faults",i:"🔧",l:"Arızalar"},{k:"depo",i:"📦",l:"Depo"},{k:"calendar",i:"📅",l:"Takvim"}];
-  const a2=(pg,k)=>pg===k||(k==="dashboard"&&pg==="person")||(k==="admin"&&pg==="otpay");
+  const a2=(pg,k)=>pg===k||(k==="dashboard"&&pg==="person")||(k==="admin"&&(pg==="otpay"||pg==="otadj"));
   const roleLabel=isAdmin?"Yönetici":isChef?"Şef":isViewer?"İzleyici":isAmir?"Amir":"Personel";
   const renderMe=()=>{
     if(!showMe)return null;
@@ -5355,6 +5497,7 @@ function AppInner(){
         {page==="approvals"&&renderApprovals()}
         {page==="admin"&&renderAdmin()}
         {page==="otpay"&&renderOtPay()}
+        {page==="otadj"&&renderAdj()}
       </div>
       <div style={S.nav}>{navItems.map(n=>(<button key={n.k} aria-current={a2(page,n.k)?"page":undefined} style={S.navB(a2(page,n.k))} onClick={()=>{setPage(n.k);setSelPerson(null);if(n.k!=="calendar"){setCalMode("view");setCalSel([]);}}}><Ico n={n.k==="approvals"&&isViewer?"eye":(NAV_ICO[n.k]||"home")} s={24} w={a2(page,n.k)?2:1.8}/>{n.l}{n.k==="approvals"&&((canApprove&&totPend>0)||(isViewer&&allPendCount>0))&&<div style={S.dot}/>}{n.k==="faults"&&pjOverdue.length>0&&<div style={S.dot}/>}{n.k==="depo"&&criticalCount>0&&<div style={S.dot}/>}</button>))}</div>
       {renderNewOT()}
@@ -5368,6 +5511,7 @@ function AppInner(){
       {renderAddUser()}
       {renderEditUser()}
       {renderOTDetail()}
+      {renderAdjSheet()}
       {renderLVDetail()}
       {renderDayDetail()}
       {renderAddFMat()}
