@@ -8,8 +8,8 @@ export const gunEkle=(s,n)=>{const d=oku(s);d.setDate(d.getDate()+n);return `${d
 export const gunAd=s=>{const d=oku(s);return `${d.getDate()} ${AY[d.getMonth()]} ${GUN[d.getDay()]}`;};
 export const nobetAd=(g,tur)=>`${gunAd(g)} ${tur==="night"?"gecesi":tur==="weekend_day"?"gündüz nöbeti":"gündüz"}`;
 export const birim=p=>p?.department||"mekanik";
-// Kimler gelebilir: önce sorunsuzlar (nöbet tutanlar, o ay az tutan üstte), sonra dikkat gerekenler, en sonda yazılamayanlar
-export function adaylar({gun,tur,bolum,cikan,kisiler,gunler,izinler}){
+// Kimler gelebilir: önce sorunsuzlar (nöbet tutanlar, o ay az tutan üstte; atamayı yapan kendisi en altta), sonra dikkat gerekenler, en sonda yazılamayanlar
+export function adaylar({gun,tur,bolum,cikan,kisiler,gunler,izinler,ben}){
   const bul=(d,id)=>(gunler[d]||[]).find(s=>s.personnel_id===id),ay=gun.slice(0,7),say={},tutan=new Set(),listede=new Set();
   Object.keys(gunler).forEach(d=>(gunler[d]||[]).forEach(s=>{listede.add(s.personnel_id);if(s.shift_type===tur){tutan.add(s.personnel_id);if(d.slice(0,7)===ay)say[s.personnel_id]=(say[s.personnel_id]||0)+1;}}));
   return kisiler.filter(p=>p.id!==cikan&&!["admin","amir"].includes(p.user_role)&&(listede.has(p.id)||(p.active&&p.user_role!=="viewer"))).map(p=>{
@@ -29,7 +29,7 @@ export function adaylar({gun,tur,bolum,cikan,kisiler,gunler,izinler}){
       if(tur==="night"&&o?.shift_type==="weekend_day")dikkat.push("o günkü gündüz nöbeti boşalır");
     }
     return{p,olmaz,dikkat,durum:o?(o.shift_type==="leave"?"":DURUM[o.shift_type]||""):"çizelgede yok",sayi:say[p.id]||0,tutan:tutan.has(p.id),ayni,sinif:olmaz?2:dikkat.length?1:0};
-  }).sort((a,b)=>a.sinif-b.sinif||b.tutan-a.tutan||a.sayi-b.sayi||String(a.p.full_name).localeCompare(String(b.p.full_name),"tr"));
+  }).sort((a,b)=>a.sinif-b.sinif||(a.p.id===ben)-(b.p.id===ben)||b.tutan-a.tutan||a.sayi-b.sayi||String(a.p.full_name).localeCompare(String(b.p.full_name),"tr"));
 }
 // Kaydedince ne olacağı, düz cümleyle
 export function ozet({gun,tur,cikan,giren,neden,isGunu,bugun}){

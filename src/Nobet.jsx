@@ -9,7 +9,7 @@ const birimAd=b=>b==="elektrik"?"⚡ Elektrik":"🔧 Mekanik";
 // ═══ Kişi seçme penceresi ═══
 export function NobetDegistir({T,hedef,kisiler,gunler,izinler,isGunu,bugun,ben,onKapat,onBitti}){
   const{C,S,supabase,bildir,bina}=T,{gun,tur,bolum,satir}=hedef,gecmis=gun<bugun,[neden,setNeden]=useState(""),[giren,setGiren]=useState(null),[not,setNot]=useState(""),[acik,setAcik]=useState(""),[yuk,setYuk]=useState(false),[haber,setHaber]=useState(null);
-  const cikan=satir?kisiler.find(p=>p.id===satir.personnel_id):null,liste=useMemo(()=>adaylar({gun,tur,bolum,cikan:satir?.personnel_id,kisiler,gunler,izinler}),[gun,tur,bolum,satir,kisiler,gunler,izinler]);
+  const cikan=satir?kisiler.find(p=>p.id===satir.personnel_id):null,liste=useMemo(()=>adaylar({gun,tur,bolum,cikan:satir?.personnel_id,kisiler,gunler,izinler,ben}),[gun,tur,bolum,satir,kisiler,gunler,izinler,ben]);
   const uygun=liste.filter(a=>a.sinif<2&&a.ayni),diger=liste.filter(a=>a.sinif<2&&!a.ayni),olmaz=liste.filter(a=>a.sinif===2),secili=giren&&giren!=="bos"?kisiler.find(p=>p.id===giren):null,hazir=(!satir||neden)&&(secili||(giren==="bos"&&neden!=="degisim"));
   const baslik=tur==="day"?(satir?"Gündüz vardiyasını değiştir":"Gündüze kişi ekle"):satir?"Nöbeti değiştir":"Nöbete kişi ata",bosAd=gecmis?"Kimse gelmedi":tur==="day"?"Yerine kimse gelmeyecek":"Şimdilik boş bırak";
   const duyar=secili&&!gecmis&&secili.id!==ben?(haber?haber.has(secili.id):null):undefined;

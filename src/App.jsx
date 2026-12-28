@@ -12,7 +12,7 @@ import { bosluklar, boslukYazi } from './nobet.js';
 const toArr=(v)=>{if(Array.isArray(v))return v;if(v&&typeof v==='object'&&Array.isArray(v.data))return v.data;return[];};
 // === Önbellek (stale-while-revalidate): açılışta anında veri, arkada tazeleme ===
 const CACHE_KEY='ibb_cache_v1';
-const APP_VERSION='5.50';
+const APP_VERSION='5.51';
 // v5.46: kapanış açıklaması anlamlı mı — sunucudaki tg_not_gecerli ile aynı kural ("yapıldı", "tamam" gibi boş sözler sayılmaz)
 // v5.48: kayıtlı süre güvenilir mi? Al-bitir art arda, çok uzun ya da toplu kapanışta süre sorulur (sunucudaki is_suresi ile aynı fikir)
 const sureSorulur=(j,isler,ben)=>{if(!j.claimed_at)return true;const g=(Date.now()-new Date(j.claimed_at).getTime())/60000-(Number(j.bekle_dk)||0);if(g<5||g>240)return true;return isler.some(x=>x.id!==j.id&&x.status==="done"&&(x.claimed_by||x.completed_by)===(j.claimed_by||ben)&&x.completed_at&&Date.now()-new Date(x.completed_at).getTime()<150000);};
@@ -1987,6 +1987,7 @@ function AppInner(){
   const ayDurum=k=>{const b=selBuilding||profile?.building_id;return shMonths.find(r=>r.month===k&&(!b||r.building_id===b))||null;};
   const sonrakiAy=useMemo(()=>{const[y,m]=bugun.split("-").map(Number);return m===12?ayAnahtar(y+1,0):ayAnahtar(y,m);},[bugun]);
   const canShiftEdit=isAdmin||isChef;
+  useEffect(()=>{setShDay("");setNbHedef(null);},[bugun]); // gün dönünce seçili gün bugüne gelir: uygulama açık kaldıysa dünün nöbeti yanlışlıkla değişmesin
   // v5.50: nöbetçisi olmayan sıralar (30 gün) ve o güne götüren kısayol
   const nbBos=useMemo(()=>canShiftEdit&&shHas?bosluklar(shByDate,profileMap,bugun,31,isWorkday):[],[canShiftEdit,shHas,shByDate,profileMap,bugun]);
   const nbYakin=useMemo(()=>nbBos.filter(x=>x.gun<=shAddDays(bugun,3)),[nbBos,bugun]);
@@ -3781,6 +3782,10 @@ function AppInner(){
     const myOTs=overtimes.filter(o=>o.personnel_id===profile.id).sort((a,b)=>(b.work_date||"").localeCompare(a.work_date||""));
     const myTOT=myTotOTH(profile.id),myLH=myTotLH(profile.id),myUH=myTotUsedLV(profile.id),myRH=myRemHours(profile.id),myDB=myDebtDays(profile.id);
     return(<div>
+      {/* v5.51: boş nöbet en üstte, aşağı kaydırmadan görünsün */}
+      {nbYakin.length>0&&<button onClick={()=>nobeteGit(nbYakin[0].gun,{...nbYakin[0],satir:null})} style={{...S.crd,display:"flex",justifyContent:"space-between",alignItems:"center",gap:10,width:"100%",textAlign:"left",fontFamily:"inherit",color:C.text,marginBottom:12,border:`2px solid ${C.red}`,WebkitAppearance:"none"}}>
+        <span><span style={{display:"block",fontSize:15,fontWeight:700,color:C.red}}>🌙 {nbYakin[0].gun===bugun?"Bugün":nbYakin[0].gun===shAddDays(bugun,1)?"Yarın":fDS(nbYakin[0].gun)} · {boslukYazi(nbYakin[0])}</span><span style={{display:"block",fontSize:13,color:C.dim,marginTop:3}}>{nbYakin.length>1?`3 gün içinde ${nbYakin.length} boş nöbet var. `:""}Dokun, kişi ata</span></span>
+        <span aria-hidden="true" style={{color:C.red}}><Ico n="chev" s={20}/></span></button>}
       {/* Kendi özet kartım */}
       <div style={{...S.crd,cursor:"default",marginBottom:12}}>
         <div style={S.row}><div style={S.av(C.accentD,40)}>{ini(profile.full_name)}</div><div><div style={{fontSize:15,fontWeight:700}}>{profile.full_name}</div><div style={{fontSize:11,color:C.dim}}>{profile.role}</div></div></div>
@@ -3863,9 +3868,6 @@ function AppInner(){
             <div style={{fontSize:24}}>📋</div>
           </div>
         </div>);})()}
-      {nbYakin.length>0&&<button onClick={()=>nobeteGit(nbYakin[0].gun,{...nbYakin[0],satir:null})} style={{...S.crd,display:"flex",justifyContent:"space-between",alignItems:"center",gap:10,width:"100%",textAlign:"left",fontFamily:"inherit",color:C.text,marginBottom:12,border:`2px solid ${C.red}`,WebkitAppearance:"none"}}>
-        <span><span style={{display:"block",fontSize:15,fontWeight:700,color:C.red}}>🌙 {nbYakin[0].gun===bugun?"Bugün":nbYakin[0].gun===shAddDays(bugun,1)?"Yarın":fDS(nbYakin[0].gun)} · {boslukYazi(nbYakin[0])}</span><span style={{display:"block",fontSize:13,color:C.dim,marginTop:3}}>{nbYakin.length>1?`3 gün içinde ${nbYakin.length} boş nöbet var. `:""}Dokun, kişi ata</span></span>
-        <span aria-hidden="true" style={{color:C.red}}><Ico n="chev" s={20}/></span></button>}
       {canJobAct&&<YukKarti T={aylikT} tik={yukTik} onAc={()=>setPage("yuk")}/>}
       {canJobAct&&<KontrolKarti T={aylikT} onAc={()=>setPage("kontrol")}/>}
       {canJobAct&&<button onClick={()=>setPage("aylik")} style={{...S.crd,display:"flex",justifyContent:"space-between",alignItems:"center",gap:10,width:"100%",textAlign:"left",fontFamily:"inherit",color:C.text,marginBottom:12,WebkitAppearance:"none"}}>
