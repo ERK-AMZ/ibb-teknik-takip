@@ -5,12 +5,14 @@ import Bakim, { CihazFormlari, PlanDuzenle, bakimGunu } from './Bakim.jsx';
 import Yuk, { YukKarti } from './Yuk.jsx';
 import Arsiv from './Arsiv.jsx';
 import Kontrol, { KontrolKarti } from './Kontrol.jsx';
+import { NobetDegistir, NobetGecmis, NobetKutusu } from './Nobet.jsx';
+import { bosluklar, boslukYazi } from './nobet.js';
 
 // Safe array extractor - handles {data:[...]} objects AND raw arrays
 const toArr=(v)=>{if(Array.isArray(v))return v;if(v&&typeof v==='object'&&Array.isArray(v.data))return v.data;return[];};
 // === Önbellek (stale-while-revalidate): açılışta anında veri, arkada tazeleme ===
 const CACHE_KEY='ibb_cache_v1';
-const APP_VERSION='5.49';
+const APP_VERSION='5.50';
 // v5.46: kapanış açıklaması anlamlı mı — sunucudaki tg_not_gecerli ile aynı kural ("yapıldı", "tamam" gibi boş sözler sayılmaz)
 // v5.48: kayıtlı süre güvenilir mi? Al-bitir art arda, çok uzun ya da toplu kapanışta süre sorulur (sunucudaki is_suresi ile aynı fikir)
 const sureSorulur=(j,isler,ben)=>{if(!j.claimed_at)return true;const g=(Date.now()-new Date(j.claimed_at).getTime())/60000-(Number(j.bekle_dk)||0);if(g<5||g>240)return true;return isler.some(x=>x.id!==j.id&&x.status==="done"&&(x.claimed_by||x.completed_by)===(j.claimed_by||ben)&&x.completed_at&&Date.now()-new Date(x.completed_at).getTime()<150000);};
@@ -565,8 +567,8 @@ function AppInner(){
   const[calTab,setCalTab]=useState("leave");
   const[shScope,setShScope]=useState("me");
   const[shDay,setShDay]=useState("");
-  const[shSub,setShSub]=useState(null);
-  const[shSubNote,setShSubNote]=useState("");
+  const[nbHedef,setNbHedef]=useState(null); // v5.50: nöbet atama penceresi {gun,tur,bolum,satir}
+  const[nbTik,setNbTik]=useState(0);
   const[bugun,setBugun]=useState(todayStr());
   const[absFlags,setAbsFlags]=useState([]);
   const[devMeta,setDevMeta]=useState({bas:null,dus:null,sor:null});
@@ -1130,7 +1132,7 @@ function AppInner(){
 
   // ═══ Gunduz/Gece is devri aksiyonlari ═══
   function pjOpenNightPick(job){
-    if(nightCrew.length===0){setToast("⚠ Bugün gece nöbetçisi atanmamış — Özet > Günlük Yoklama'dan ☀️ tuşuyla ata");return;}
+    if(nightCrew.length===0){setToast("⚠ Bu gece nöbetçi yazılmamış. Takvim → Vardiya → Tüm ekip'ten kişi ata");return;}
     setNightSel([]);setModNightPick(job);
   }
   async function pjToNight(job,sel){
@@ -1191,22 +1193,6 @@ function AppInner(){
     const[y,m]=String(ds).split("-").map(Number);
     setShowNotifs(false);setPage("calendar");setCalTab("leave");setLeaveSource("overtime");setHourlyMode(false);
     setCalModId(null);setCalY(y);setCalM(m-1);setCalMode("select");setCalSel([ds]);setLeaveReason("");
-  }
-
-  // ═══ Vardiya yerine gecme aksiyonu ═══
-  async function submitSub(row,toId){
-    if(!canShiftEdit){setToast("⚠ Vardiya değiştirme yetkiniz yok");return;}
-    setSubmitting(true);
-    try{
-      const{data,error}=await supabase.rpc("shift_substitute",
-        {p_date:row.shift_date,p_from:row.personnel_id,p_to:toId,p_by:profile.id,p_note:shSubNote.trim()||null});
-      if(error)throw error;
-      if(!data?.ok){setToast("⚠ "+(data?.hata||"İşlem yapılamadı"));setSubmitting(false);return;}
-      await fetchShifts();
-      setShSub(null);setShSubNote("");
-      setToast(`🔄 ${data.kimden} yerine ${data.kime} atandı`);
-    }catch(e){setToast("Hata: "+(e?.message||""));}
-    setSubmitting(false);
   }
 
   // ═══ Haftalik degerlendirme aksiyonu ═══
@@ -2001,26 +1987,10 @@ function AppInner(){
   const ayDurum=k=>{const b=selBuilding||profile?.building_id;return shMonths.find(r=>r.month===k&&(!b||r.building_id===b))||null;};
   const sonrakiAy=useMemo(()=>{const[y,m]=bugun.split("-").map(Number);return m===12?ayAnahtar(y+1,0):ayAnahtar(y,m);},[bugun]);
   const canShiftEdit=isAdmin||isChef;
-  // Yerine gecebilecekler — engel sebebiyle birlikte, engelsizler once
-  const shCandidates=useCallback((row)=>{
-    const d=row.shift_date,prev=shAddDays(d,-1),dep=profileMap.get(row.personnel_id)?.department||"mekanik";
-    const cizelgede=new Set(bShifts.map(s=>s.personnel_id));
-    return bProfiles.filter(p=>(p.active||cizelgede.has(p.id))&&p.id!==row.personnel_id).map(p=>{
-      const own=(shByDate[d]||[]).find(s=>s.personnel_id===p.id);
-      const pv=(shByDate[prev]||[]).find(s=>s.personnel_id===p.id);
-      const izinli=bLeaves.some(l=>l.status==="approved"&&l.personnel_id===p.id&&(Array.isArray(l.dates)?l.dates:[]).includes(d));
-      const yrn=(shByDate[shAddDays(d,1)]||[]).find(s=>s.personnel_id===p.id);
-      let blok=null;
-      if(!p.active)blok="kadro kaydı pasif";
-      else if(own&&SH_WORK.includes(own.shift_type))blok="o gün "+SH_LBL[own.shift_type][0].toLowerCase();
-      else if(own&&own.shift_type==="leave")blok="o gün vardiyadan çıkarılmış";
-      else if(izinli)blok="o gün izinli";
-      else if(pv&&pv.shift_type==="night")blok="önceki gece nöbetteydi";
-      else if(row.shift_type==="night"&&yrn&&SH_WORK.includes(yrn.shift_type))blok="ertesi gün de vardiyada";
-      return{p,blok,farkli:(p.department||"mekanik")!==dep,durum:own?SH_LBL[own.shift_type][0]:"çizelgede yok"};
-    }).sort((a,b)=>(a.blok?1:0)-(b.blok?1:0)||(a.farkli?1:0)-(b.farkli?1:0)||String(a.p.full_name).localeCompare(String(b.p.full_name),"tr"));
-  },[bProfiles,bShifts,shByDate,bLeaves,profileMap]);
-
+  // v5.50: nöbetçisi olmayan sıralar (30 gün) ve o güne götüren kısayol
+  const nbBos=useMemo(()=>canShiftEdit&&shHas?bosluklar(shByDate,profileMap,bugun,31,isWorkday):[],[canShiftEdit,shHas,shByDate,profileMap,bugun]);
+  const nbYakin=useMemo(()=>nbBos.filter(x=>x.gun<=shAddDays(bugun,3)),[nbBos,bugun]);
+  const nobeteGit=(gun,hedef)=>{setPage("calendar");setCalTab("shift");setShScope("team");setShDay(gun);setNbHedef(hedef||null);};
   // Cizelge tutarlilik kontrolleri — bugunden itibaren 30 gun
   const shIssues=useMemo(()=>{
     if(!shHas)return[];
@@ -2038,11 +2008,8 @@ function AppInner(){
       const gun=shByDate[d]||[];
       if(gun.length===0){out.push({d,tip:"bos",mesaj:"Bu gün için hiç çizelge kaydı yok"});return;}
       const gece=gun.filter(s=>s.shift_type==="night");
-      if(gece.length!==2)out.push({d,tip:"gece",mesaj:`Gece nöbetinde ${gece.length} kişi var (normalde 2)`});
-      else{
-        const dep=new Set(gece.map(s=>profileMap.get(s.personnel_id)?.department||"mekanik"));
-        if(dep.size===1)out.push({d,tip:"birim",mesaj:`Gece nöbetinin ikisi de ${[...dep][0]==="elektrik"?"elektrik":"mekanik"} — diğer birim boş`});
-      }
+      if(gece.length>2)out.push({d,tip:"gece",mesaj:`Gecede ${gece.length} kişi yazılı (normalde 1 mekanik + 1 elektrik)`});
+      bosluklar(shByDate,profileMap,d,1,isWorkday).forEach(x=>out.push({d,tip:"gece",mesaj:boslukYazi(x)}));
       gun.forEach(s=>{
         if(!SH_WORK.includes(s.shift_type))return;
         if(lvSet.has(s.personnel_id+"|"+d))
@@ -2243,7 +2210,8 @@ function AppInner(){
     // Low stock (chef/admin)
     if((isChef||isAdmin)&&bMaterials.filter(m=>m.current_stock<=m.min_stock&&m.min_stock>0).length>0)notifs.push({id:"stock",type:"error",icon:"📦",text:`${bMaterials.filter(m=>m.current_stock<=m.min_stock&&m.min_stock>0).length} malzeme kritik seviyede`,time:new Date().toISOString()});
     if(shToday&&shToday.shift_type==="night")notifs.push({id:"shnight",type:"info",icon:"🌙",text:"Bu gece nöbetçisiniz — 17:00\u201308:00",time:new Date().toISOString()});
-    if(shToday&&shToday.source==="substitute")notifs.push({id:"shsub",type:"warning",icon:"🔄",text:`Bugün ${getU(shToday.original_personnel_id)?.full_name||"bir arkadaşınız"} yerine vardiyadasınız`,time:new Date().toISOString()});
+    if(shToday&&shToday.source==="substitute")notifs.push({id:"shsub",type:"warning",icon:"🔄",text:shToday.original_personnel_id?`Bugün ${getU(shToday.original_personnel_id)?.full_name||"bir arkadaşınız"} yerine vardiyadasınız`:"Bugünkü vardiyanız sonradan yazıldı",time:new Date().toISOString()});
+    if(nbYakin.length>0)notifs.push({id:"nbbos",type:"error",icon:"🌙",text:`${fDS(nbYakin[0].gun)} · ${boslukYazi(nbYakin[0])}${nbYakin.length>1?` (+${nbYakin.length-1})`:""}`,time:new Date().toISOString()});
     if((isChef||isAdmin)&&revDue.length>0)notifs.push({id:"review",type:"warning",icon:"📋",text:`${revDueAll.length} arıza değerlendirme bekliyor`,time:new Date().toISOString()});
     if(fmWaitingFaults.length>0)notifs.push({id:"fmwait",type:"warning",icon:"🧰",text:`${fmWaitingFaults.length} arıza malzeme bekliyor`,time:new Date().toISOString()});
     if((isChef||isAdmin)&&mtOverdue.length>0)notifs.push({id:"mtlate",type:"error",icon:"🛠",text:`${mtOverdue.length} bakım gecikmiş`,time:new Date().toISOString()});
@@ -2264,7 +2232,7 @@ function AppInner(){
     notifTimes.current=yeni;
     // Sort by time desc
     return notifs.sort((a,b)=>(b.time||"").localeCompare(a.time||""));
-  },[profile,leavesState,overtimes,adjs,pendOTs,pendLVs,bMaterials,isChef,isAdmin,mtOverdue,mtOpenThisMonth,pjMine,fmWaitingFaults,fmRequested,revDue,revDueAll,shToday,profileMap,myOpenFlags,myClosedFlags,mgrOpenCount,mgrFlags,jobAcilBekleyen,pjOverdue]);
+  },[profile,leavesState,overtimes,adjs,pendOTs,pendLVs,bMaterials,isChef,isAdmin,mtOverdue,mtOpenThisMonth,pjMine,fmWaitingFaults,fmRequested,revDue,revDueAll,shToday,profileMap,myOpenFlags,myClosedFlags,mgrOpenCount,mgrFlags,jobAcilBekleyen,pjOverdue,nbYakin]);
 
   const unreadNotifs=useMemo(()=>{
     try{const lastSeen=localStorage.getItem("notif_seen")||"";return notifications.filter(n=>n.time>lastSeen).length;}catch(e){return notifications.length;}
@@ -2675,7 +2643,7 @@ function AppInner(){
         </div>)}
         {pjTab==="night"&&(<div>
           {nightCrew.length>0&&<div style={{fontSize:11,color:C.dim,marginBottom:10}}>🌙 Bu gece nöbetçi: <b style={{color:C.blue}}>{nightCrew.map(u=>u.full_name).join(", ")}</b></div>}
-          {nightCrew.length===0&&<div style={{fontSize:11,color:C.orange,marginBottom:10}}>⚠ Bugün gece nöbetçisi atanmamış — Özet {">"} Günlük Yoklama'dan ☀️ tuşuna basarak ata</div>}
+          {nightCrew.length===0&&<div style={{fontSize:13,color:C.orange,marginBottom:10}}>⚠ Bu gece nöbetçi yazılmamış{canShiftEdit?". Takvim → Vardiya → Tüm ekip'ten kişi ata":""}</div>}
           {pjMine.length>0&&<>
             <div style={{...S.sec,fontSize:13,color:C.blue,marginBottom:8}}><span>🌙</span> Gece İşlerim ({pjMine.length})</div>
             {pjMine.map(jobCard)}
@@ -3407,6 +3375,7 @@ function AppInner(){
         ⏰ Bugün saatlik izni var ({saatlik.total_hours} saat). İzin bitince gelecekse <b>yok işaretleme</b> — Vazgeç'e bas, geldiğinde ✅ yap.</div>}
       {geceKilit&&<div style={{background:C.blueD,border:`1px solid ${C.blue}55`,borderRadius:9,padding:"8px 10px",marginBottom:10,fontSize:12,color:C.blue}}>
         🌙 Gece vardiyası 17:00'de başlıyor. Şimdi sadece <b>sözlü izin</b> ya da <b>rapor</b> kaydedilebilir; gelmezse 17:00'den sonra işaretle.</div>}
+      {canShiftEdit&&["night","weekend_day"].includes(plan?.shift_type)&&opt("🔁","Yerine başkası gelecek","Nedenini ve gelecek kişiyi seç, çizelge ile yoklama birlikte düzelir",()=>{kapat();setNbHedef({gun:td,tur:plan.shift_type,bolum:u.department||"mekanik",satir:plan});},C.accent)}
       {bekleyen&&opt("🌴","İzin talebi var — izinli işaretle","Bekleyen talebi onay sürecinde",()=>markAbsent(u,"izinli"),C.teal,geceKilit)}
       {!absSrc
         ?opt("🗣","Sözlü izin verdim","Kişi adına izin kaydı oluşur, yöneticiye onaya gider",()=>setAbsSrc(true),C.accent)
@@ -3428,43 +3397,6 @@ function AppInner(){
           :"48 saatte izin girilmezse 8 saat mesai izni otomatik düşülür."}
       </div>
       <button style={S.btn(C.bg,C.muted)} onClick={kapat}>Vazgeç</button>
-    </div></div>);
-  };
-
-  const renderShSub=()=>{
-    if(!shSub)return null;const row=shSub;const u=getU(row.personnel_id);const L=SH_LBL[row.shift_type];
-    const adaylar=shCandidates(row);
-    const uygun=adaylar.filter(a=>!a.blok).length;
-    return(<div data-geri="1" style={S.mod} onClick={()=>setShSub(null)}><div style={S.modC} onClick={e=>e.stopPropagation()}>
-      <div style={S.modH}/>
-      <div style={{fontSize:17,fontWeight:700,marginBottom:4}}>🔄 Yerine Ata</div>
-      <div style={{fontSize:13,color:C.dim,marginBottom:12}}>
-        {fDS(row.shift_date)} · <b style={{color:L[3]}}>{L[0]}</b> {L[1]&&`(${L[1]})`}<br/>
-        <b style={{color:C.text}}>{u?u.full_name:"—"}</b> yerine kim girecek?
-      </div>
-      <div style={S.lbl}>Not (isteğe bağlı)</div>
-      <input style={S.inp} placeholder="Örn. raporlu, izinli, görevlendirme" value={shSubNote} onChange={e=>setShSubNote(e.target.value)}/>
-      <div style={{fontSize:11,color:C.dim,margin:"12px 0 6px"}}>{uygun} kişi uygun · toplam {adaylar.length} personel</div>
-      <div style={{maxHeight:"42"+VH,overflowY:"auto",margin:"0 -4px",padding:"0 4px"}}>
-        {adaylar.map(a=>(
-          <div key={a.p.id} style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,
-            padding:"9px 10px",marginBottom:6,borderRadius:9,background:a.blok?"transparent":C.bg,
-            border:`1px solid ${a.blok?C.border:(a.farkli?C.orange+"55":C.green+"44")}`,opacity:a.blok?0.45:1}}>
-            <div style={{flex:1,minWidth:0}}>
-              <div style={{fontSize:13,fontWeight:600}}>{a.p.full_name}</div>
-              <div style={{fontSize:10,color:a.blok?C.red:C.muted}}>
-                {a.blok?"⛔ "+a.blok:a.durum}
-                {!a.blok&&a.farkli&&<span style={{color:C.orange}}> · ⚠ farklı birim</span>}
-              </div>
-            </div>
-            <button style={S.btnS(a.blok?C.bg:C.greenD,a.blok?C.dim:C.green)} disabled={!!a.blok||submitting}
-              onClick={()=>submitSub(row,a.p.id)}>{a.blok?"—":"Ata"}</button>
-          </div>))}
-      </div>
-      <div style={{fontSize:10,color:C.dim,margin:"8px 0 12px"}}>
-        ⚠ Gece vardiyası normalde 1 mekanik + 1 elektrik olarak kurulur. Farklı birimden atarsanız o gece o birim boş kalır.
-      </div>
-      <button style={S.btn(C.bg,C.muted)} onClick={()=>setShSub(null)}>Vazgeç</button>
     </div></div>);
   };
 
@@ -3822,7 +3754,7 @@ function AppInner(){
                     {L?L[0]:"Çizelgede kayıt yok"}</div>
                   {L&&L[1]&&<div style={{fontSize:11,color:C.dim,marginTop:1}}>{L[1]}</div>}
                   {shToday?.source==="substitute"&&<div style={{fontSize:10,color:C.orange,marginTop:2}}>
-                  🔄 {getU(shToday.original_personnel_id)?.full_name||"?"} yerine</div>}
+                  🔄 {shToday.original_personnel_id?`${getU(shToday.original_personnel_id)?.full_name||"?"} yerine`:"sonradan yazıldı"}</div>}
               </div>
               <div style={{textAlign:"right",minWidth:78}}>
                 <div style={{fontSize:9,color:C.muted,fontWeight:700}}>YARIN</div>
@@ -3897,7 +3829,7 @@ function AppInner(){
                 {L?L[0]:"Çizelgede kayıt yok"}</div>
               {L&&L[1]&&<div style={{fontSize:11,color:C.dim,marginTop:1}}>{L[1]}</div>}
               {shToday?.source==="substitute"&&<div style={{fontSize:10,color:C.orange,marginTop:2}}>
-                🔄 {getU(shToday.original_personnel_id)?.full_name||"?"} yerine</div>}
+                🔄 {shToday.original_personnel_id?`${getU(shToday.original_personnel_id)?.full_name||"?"} yerine`:"sonradan yazıldı"}</div>}
             </div>
             <div style={{textAlign:"right",minWidth:78}}>
               <div style={{fontSize:9,color:C.muted,fontWeight:700}}>YARIN</div>
@@ -3931,6 +3863,9 @@ function AppInner(){
             <div style={{fontSize:24}}>📋</div>
           </div>
         </div>);})()}
+      {nbYakin.length>0&&<button onClick={()=>nobeteGit(nbYakin[0].gun,{...nbYakin[0],satir:null})} style={{...S.crd,display:"flex",justifyContent:"space-between",alignItems:"center",gap:10,width:"100%",textAlign:"left",fontFamily:"inherit",color:C.text,marginBottom:12,border:`2px solid ${C.red}`,WebkitAppearance:"none"}}>
+        <span><span style={{display:"block",fontSize:15,fontWeight:700,color:C.red}}>🌙 {nbYakin[0].gun===bugun?"Bugün":nbYakin[0].gun===shAddDays(bugun,1)?"Yarın":fDS(nbYakin[0].gun)} · {boslukYazi(nbYakin[0])}</span><span style={{display:"block",fontSize:13,color:C.dim,marginTop:3}}>{nbYakin.length>1?`3 gün içinde ${nbYakin.length} boş nöbet var. `:""}Dokun, kişi ata</span></span>
+        <span aria-hidden="true" style={{color:C.red}}><Ico n="chev" s={20}/></span></button>}
       {canJobAct&&<YukKarti T={aylikT} tik={yukTik} onAc={()=>setPage("yuk")}/>}
       {canJobAct&&<KontrolKarti T={aylikT} onAc={()=>setPage("kontrol")}/>}
       {canJobAct&&<button onClick={()=>setPage("aylik")} style={{...S.crd,display:"flex",justifyContent:"space-between",alignItems:"center",gap:10,width:"100%",textAlign:"left",fontFamily:"inherit",color:C.text,marginBottom:12,WebkitAppearance:"none"}}>
@@ -4048,7 +3983,7 @@ function AppInner(){
           </div>
           :sonTeyit?<div style={{fontSize:11,color:C.green,fontWeight:700,marginBottom:8}}>✅ Teyit edildi · {getU(sonTeyit.confirmed_by)?.full_name||"—"} · {new Date(sonTeyit.confirmed_at).toLocaleTimeString("tr-TR",{hour:"2-digit",minute:"2-digit"})}</div>
           :otoHepsi.length===0&&schedIds.size>0&&saatNow<8*60+35?<div style={{fontSize:11,color:C.dim,marginBottom:8}}>{"🤖 Liste 08:30'da çizelgeden otomatik dolacak, teyit bildirimi teknik şefe gidecek."}</div>:null}
-          {canMark&&<div style={{fontSize:10,color:C.dim,marginBottom:8}}>✅ olana dokun → gelmediyse sebebini seç. ⬜ olana dokun → geldi. Gündüz/gece vardiya çizelgesinden gelir; değişiklik için Takvim → Vardiya → Yerine ata.</div>}
+          {canMark&&<div style={{fontSize:12,color:C.dim,marginBottom:8}}>✅ olana dokun → gelmediyse sebebini seç. ⬜ olana dokun → geldi. Nöbeti başkası tutacaksa aşağıdaki “Nöbeti değiştir”e bas.</div>}
           <div style={{display:"flex",alignItems:"center",gap:6,marginBottom:6}}>
             <span style={{fontSize:11,fontWeight:700,color:C.orange}}>☀️ Gündüz</span>
             <span style={{fontSize:10,color:C.dim}}>{dayL.length} kişi · {dPres} mesaide</span>
@@ -4064,7 +3999,8 @@ function AppInner(){
           <div style={{borderTop:`1px solid ${C.border}`,marginTop:10,paddingTop:8}}>
             <div style={{display:"flex",alignItems:"center",gap:6,marginBottom:6}}>
               <span style={{fontSize:11,fontWeight:700,color:C.blue}}>🌙 Bu gece</span>
-              <span style={{fontSize:10,color:C.dim}}>{nightL.length>0?(!geceAcik?`${nightL.length} kişi · 17:00'de başlar`:`${nPres}/${nightL.length} geldi`):(canMark?"☀️'e basıp gece ata":"atanmadı")}</span>
+              <span style={{fontSize:12,color:C.dim,flex:1}}>{nightL.length>0?(!geceAcik?`${nightL.length} kişi · 17:00'de başlar`:`${nPres}/${nightL.length} geldi`):schedIds.size>0?"nöbetçi yazılmamış":(canMark?"☀️'e basıp gece ata":"atanmadı")}</span>
+              {canShiftEdit&&schedIds.size>0&&<button onClick={()=>nobeteGit(td)} style={{...S.btnS(C.bg,C.text),minHeight:44,flexShrink:0}}>Nöbeti değiştir</button>}
             </div>
             {nightL.length>0&&<div style={{display:"flex",flexWrap:"wrap",gap:6}}>{nightL.map(chip)}</div>}
           </div>
@@ -4087,7 +4023,8 @@ function AppInner(){
               <div style={{fontSize:12,color:C.dim,marginTop:2,marginBottom:12}}>Dün gece nöbeti · {fDS(dun)} 17:00 → bugün 08:00</div>
               {[["present",null,"✅ Nöbeti tuttu",C.green],["absent","raporlu","🏥 Raporlu",C.orange],["absent","habersiz","❓ Gelmedi / erken ayrıldı",C.red]].map(([st,rs,lbl,col])=>(
                 <button key={lbl} disabled={submitting} onClick={()=>markNightPrev(gnSheet.id,st,rs)} style={{...S.btnS(col+"1a",col),width:"100%",padding:"12px",marginBottom:8,fontSize:14}}>{lbl}</button>))}
-              <div style={{fontSize:10,color:C.muted,marginTop:2}}>Sözlü izin verdiysen vardiyayı önceden Takvim → Vardiya → Yerine ata ile devretmek gerekir.</div>
+              {canShiftEdit&&(()=>{const st=dunSh.find(s=>s.personnel_id===gnSheet.id&&s.shift_type==="night");return st?<button disabled={submitting} onClick={()=>{setGnSheet(null);setNbHedef({gun:dun,tur:"night",bolum:gnSheet.department||"mekanik",satir:st});}} style={{...S.btnS(C.accentD,C.accent),width:"100%",padding:"12px",marginBottom:8,fontSize:14}}>🔁 Yerine başkası geldi</button>:null;})()}
+              <div style={{fontSize:12,color:C.dim,marginTop:2}}>Nöbeti başkası tuttuysa “Yerine başkası geldi”yi seç: çizelge, yoklama ve puantaj birlikte düzelir.</div>
               <button onClick={()=>setGnSheet(null)} style={{...S.btnS(C.bg,C.dim),width:"100%",padding:"11px",marginTop:8}}>Vazgeç</button>
             </div>
           </div>}
@@ -4278,7 +4215,7 @@ function AppInner(){
     const ayBandi=(k)=>{const d=ayDurum(k);if(!d)return null;const adi=MONTHS[Number(k.slice(5,7))-1];
       if(d.status==="taslak")return(<div style={{background:C.orangeD,border:`1px solid ${C.orange}44`,borderRadius:12,padding:"10px 12px",marginBottom:12}}>
         <div style={{fontSize:12,fontWeight:800,color:C.orange}}>📝 {adi} çizelgesi TASLAK</div>
-        <div style={{fontSize:11,color:C.dim,marginTop:3}}>{canShiftEdit?(d.note?d.note+". ":"")+"Gece nöbetlerini ve izinleri kontrol et, gerekirse \"Yerine ata\" ile düzelt, sonra onayla.":"Şef onaylayana kadar değişebilir."}</div>
+        <div style={{fontSize:11,color:C.dim,marginTop:3}}>{canShiftEdit?(d.note?d.note+". ":"")+"Gece nöbetlerini ve izinleri kontrol et, gerekirse \"Değiştir\" ile düzelt, sonra onayla.":"Şef onaylayana kadar değişebilir."}</div>
         {canShiftEdit&&<button disabled={submitting} onClick={()=>setShiftMonth(k,"onayli")} style={{...S.btnS(C.green,"#fff"),width:"100%",marginTop:8,padding:"10px"}}>✓ {adi} çizelgesini onayla</button>}
       </div>);
       return(<div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,fontSize:11,color:C.green,fontWeight:700,marginBottom:10}}>
@@ -4345,30 +4282,32 @@ function AppInner(){
     const blok=(t)=>{const rows=grup(t);if(rows.length===0)return null;const L=SH_LBL[t];
       return(<div key={t} style={{...S.crd,padding:12,marginBottom:10,borderColor:L[3]+"44"}}>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}>
-          <div style={{fontSize:13,fontWeight:800,color:L[3]}}>{L[2]} {L[0]}</div>
-          <div style={{fontSize:10,color:C.dim}}>{L[1]}</div>
+          <div style={{fontSize:15,fontWeight:800,color:L[3]}}>☀️ {L[0]} · {rows.length} kişi</div>
+          <div style={{fontSize:13,color:C.dim}}>{L[1]}</div>
         </div>
         {rows.map(s=>{const u=getU(s.personnel_id);
           return(<div key={s.id} style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,padding:"7px 0",borderTop:`1px solid ${C.border}`}}>
             <div style={{flex:1,minWidth:0}}>
-              <div style={{fontSize:13,fontWeight:600}}>{u?u.full_name:"—"}</div>
-              <div style={{fontSize:10,color:C.muted}}>
+              <div style={{fontSize:15,fontWeight:600}}>{u?u.full_name:"—"}</div>
+              <div style={{fontSize:13,color:C.dim}}>
                 {(u?.department||"mekanik")==="elektrik"?"⚡ Elektrik":"🔧 Mekanik"}
-                {s.source==="substitute"&&<span style={{color:C.orange}}> · 🔄 {getU(s.original_personnel_id)?.full_name||"?"} yerine</span>}
+                {s.source==="substitute"&&<span style={{color:C.orange,fontWeight:600}}> · {s.original_personnel_id?`${getU(s.original_personnel_id)?.full_name||"?"} yerine`:"sonradan yazıldı"}</span>}
               </div>
             </div>
             {canShiftEdit&&SH_WORK.includes(s.shift_type)&&
-              <button style={S.btnS(C.orangeD,C.orange)} disabled={submitting} onClick={()=>{setShSubNote("");setShSub(s);}}>Yerine ata</button>}
+              <button style={{...S.btnS(C.bg,C.text),minHeight:44}} onClick={()=>setNbHedef({gun,tur:t,bolum:u?.department||"mekanik",satir:s})}>Değiştir</button>}
           </div>);})}
+        {canShiftEdit&&t==="day"&&<button style={{...S.btnS("transparent",C.accent),minHeight:44,width:"100%",marginTop:6,border:`1px dashed ${C.accent}66`}} onClick={()=>setNbHedef({gun,tur:"day",bolum:"",satir:null})}>+ Gündüze kişi ekle</button>}
       </div>);};
+    const nobet=(t)=>(t==="night"||!isWorkday(gun)||grup(t).length>0)&&<NobetKutusu key={t} T={aylikT} gun={gun} tur={t} baslik={t==="night"?"🌙 Gece nöbeti":"☀️ Gündüz nöbeti (tatil)"} saat={SH_LBL[t][1]} renk={SH_LBL[t][3]} satirlar={grup(t)} kisi={id=>profileMap.get(id)} isim={id=>getU(id)?.full_name||"—"} duzenler={canShiftEdit} onSec={setNbHedef}/>;
     const izinli=liste.filter(s=>s.shift_type==="leave");
     return(<div>
       {kapsam}
       {canShiftEdit&&shIssues.length>0&&<div style={{...S.lawBox,marginBottom:12,borderColor:C.orange+"55",background:"rgba(181,71,8,0.06)"}}>
-        <div style={{fontSize:12,fontWeight:800,color:C.orange,marginBottom:5}}>⚠ Çizelgede {shIssues.length} uyarı (30 gün)</div>
-        {shIssues.slice(0,3).map((x,i)=>(<div key={i} style={{fontSize:11,color:C.dim,padding:"2px 0",cursor:"pointer"}}
-          onClick={()=>setShDay(x.d)}><b style={{color:C.orange}}>{fDS(x.d)}</b> — {x.mesaj}</div>))}
-        {shIssues.length>3&&<div style={{fontSize:10,color:C.muted,marginTop:4}}>+{shIssues.length-3} uyarı daha</div>}
+        <div style={{fontSize:14,fontWeight:800,color:C.orange,marginBottom:2}}>⚠ Çizelgede {shIssues.length} uyarı (30 gün)</div>
+        {shIssues.slice(0,3).map((x,i)=>(<button key={i} style={{display:"block",width:"100%",textAlign:"left",border:"none",background:"none",fontFamily:"inherit",fontSize:14,color:C.text,padding:"8px 0",minHeight:40,cursor:"pointer"}}
+          onClick={()=>setShDay(x.d)}><b style={{color:C.orange}}>{fDS(x.d)}</b> · {x.mesaj}</button>))}
+        {shIssues.length>3&&<div style={{fontSize:13,color:C.dim,marginTop:2}}>+{shIssues.length-3} uyarı daha</div>}
       </div>}
       <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:14}}>
         <button onClick={()=>setShDay(shAddDays(gun,-1))} style={{background:C.accentD,border:"none",color:C.accent,width:40,height:40,borderRadius:10,cursor:"pointer",fontSize:18,fontWeight:700,WebkitAppearance:"none"}}>&#8249;</button>
@@ -4380,13 +4319,14 @@ function AppInner(){
       </div>
       {ayBandi(gun.slice(0,7)+"-01")}
       {liste.length===0?<div style={{...S.crd,padding:18,textAlign:"center",fontSize:13,color:C.dim}}>Bu tarih için çizelge yok</div>
-        :<>{["night","weekend_day","day"].map(blok)}
+        :<>{["night","weekend_day"].map(nobet)}{blok("day")}
           {izinli.length>0&&<div style={{...S.lawBox,borderColor:C.red+"33"}}>
-            <div style={{fontSize:12,fontWeight:700,color:C.red,marginBottom:4}}>🌴 İzinli / vardiyası devredilen</div>
-            {izinli.map(s=><div key={s.id} style={{fontSize:11,color:C.dim,padding:"2px 0"}}>{getU(s.personnel_id)?.full_name||"—"} — {s.source==="manual"?"vardiyası devredildi":"yıllık izin (çizelge)"}{s.note?" · "+s.note:""}</div>)}
+            <div style={{fontSize:14,fontWeight:700,color:C.red,marginBottom:4}}>🌴 İzinli / vardiyası devredilen</div>
+            {izinli.map(s=><div key={s.id} style={{fontSize:13,color:C.dim,padding:"2px 0"}}>{getU(s.personnel_id)?.full_name||"—"}: {s.source==="manual"?(s.note||"vardiyası devredildi"):"yıllık izin"+(s.note?" · "+s.note:"")}</div>)}
           </div>}
-          <div style={{fontSize:10,color:C.dim,textAlign:"center",marginTop:10}}>
-            Nİ/H/RT olanlar listelenmez — sadece o gün görevli ve izinli olanlar görünür
+          {canShiftEdit&&<NobetGecmis T={aylikT} isim={id=>getU(id)?.full_name||"—"} tik={nbTik} onDegisti={()=>{fetchShifts();fetchAttendance();}}/>}
+          <div style={{fontSize:12,color:C.dim,textAlign:"center",marginTop:10}}>
+            Nöbet izni, tatil ve resmî tatildekiler burada görünmez.
           </div></>}
     </div>);
   };
@@ -5452,7 +5392,7 @@ function AppInner(){
       {renderPaste()}
       {renderZorOnay()}
       {renderZorluk()}
-      {renderShSub()}
+      {nbHedef&&canShiftEdit&&<NobetDegistir key={nbHedef.gun+nbHedef.tur+(nbHedef.satir?.id||nbHedef.bolum||"")} T={aylikT} hedef={nbHedef} kisiler={bProfiles} gunler={shByDate} izinler={bLeaves} isGunu={isWorkday} bugun={bugun} ben={profile?.id} onKapat={()=>setNbHedef(null)} onBitti={()=>{setNbHedef(null);setNbTik(t=>t+1);fetchShifts();fetchAttendance();}}/>}
       {renderAbsSheet()}
       {showMtDP&&<CustomDatePicker value={mtForm.done_date||todayStr()} onChange={v=>setMtForm(p=>({...p,done_date:v}))} onClose={()=>setShowMtDP(false)}/>}
       {showDatePicker&&<CustomDatePicker value={otForm.date||todayStr()} onChange={v=>setOtForm(p=>({...p,date:v}))} onClose={()=>setShowDatePicker(false)}/>}
@@ -5469,8 +5409,9 @@ function AppInner(){
           <div style={{overflowY:"auto",maxHeight:`calc(70${VH} - 50px)`,padding:8}}>
             {notifications.length===0?<div style={{padding:30,textAlign:"center",color:C.dim,fontSize:13}}>Bildirim yok ✓</div>:
             notifications.map(n=>(
-              <div key={n.id} style={{display:"flex",gap:10,padding:"10px 8px",borderBottom:`1px solid ${C.border}`,cursor:["review","stock","pend","mtlate","mtnow","pjnight","fmwait","shnight","shsub","absflag","absmgr","jobacil","joblate"].includes(n.id)?"pointer":"default"}} onClick={()=>{
+              <div key={n.id} style={{display:"flex",gap:10,padding:"10px 8px",borderBottom:`1px solid ${C.border}`,cursor:["review","stock","pend","mtlate","mtnow","pjnight","fmwait","shnight","shsub","absflag","absmgr","jobacil","joblate","nbbos"].includes(n.id)?"pointer":"default"}} onClick={()=>{
                 if(n.id==="review"){setPage("faults");setFaultTab("active");setShowNotifs(false);}
+                else if(n.id==="nbbos"&&nbYakin[0]){setShowNotifs(false);nobeteGit(nbYakin[0].gun,{...nbYakin[0],satir:null});}
                 else if(n.id==="absflag"&&myOpenFlags[0]){openLeaveFor(myOpenFlags[0].flag_date);}
                 else if(n.id==="absmgr"){setPage("dashboard");setShowNotifs(false);}
                 else if(n.id==="jobacil"||n.id==="joblate"){setPage("faults");setFaultTab("jobs");setShowNotifs(false);}
@@ -5487,7 +5428,7 @@ function AppInner(){
                   <div style={{fontSize:13,fontWeight:600,color:n.type==="error"?C.red:n.type==="warning"?C.orange:C.green}}>{n.text}</div>
                   {n.time&&<div style={{fontSize:10,color:C.muted,marginTop:2}}>{(()=>{try{const d=new Date(n.time);const diff=Math.round((Date.now()-d.getTime())/60000);if(diff<60)return diff+" dk önce";if(diff<1440)return Math.round(diff/60)+" saat önce";return Math.round(diff/1440)+" gün önce";}catch(e){return"";}})()}</div>}
                 </div>
-                {["review","stock","pend","mtlate","mtnow","pjnight","fmwait","shnight","shsub","absflag","absmgr","jobacil","joblate"].includes(n.id)&&<div style={{color:C.accent,fontSize:16,alignSelf:"center"}}>›</div>}
+                {["review","stock","pend","mtlate","mtnow","pjnight","fmwait","shnight","shsub","absflag","absmgr","jobacil","joblate","nbbos"].includes(n.id)&&<div style={{color:C.accent,fontSize:16,alignSelf:"center"}}>›</div>}
               </div>
             ))}
           </div>
