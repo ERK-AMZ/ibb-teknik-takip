@@ -98,6 +98,19 @@ function Rutin({T,rutin,onKaydet}){
   </div>);
 }
 
+// ═══ Kayıt düzeni: Aldım / Bitti anında mı basılıyor? (v5.49) ═══
+function KayitDuzeni({T}){
+  const{C,S,supabase,bina}=T,[v,setV]=useState(null),[ac,setAc]=useState(false);
+  useEffect(()=>{let dur=false;(async()=>{try{const{data}=await supabase.rpc("kayit_duzeni",{p_bina:bina});if(!dur&&data?.ok)setV(data);}catch(e){}})();return()=>{dur=true;};},[supabase,bina]);
+  if(!v||!v.n)return null;const l=ac?v.kisiler:v.kisiler.slice(0,4);
+  return(<div style={{...S.crd,cursor:"default"}}><div style={{fontSize:16,fontWeight:800,marginBottom:4}}>Kayıt düzeni</div>
+    <div style={{fontSize:14,lineHeight:1.45,marginBottom:4}}>Son 14 günde <b>{v.n} işin %{oran(v.aninda,v.n)} kadarı</b> anında girildi.</div><div style={{fontSize:13,color:C.dim,marginBottom:12}}>Sonradan girilen {v.sonradan} · topluca kapatılan {v.toplu} · açık unutulan {v.uzun}. Hedef %80.</div>
+    <div style={{display:"grid",gap:12}}>{l.map(k=>(<div key={k.id}><div style={{display:"flex",justifyContent:"space-between",gap:8,fontSize:14}}><span style={{fontWeight:600}}>{k.ad}</span><span style={{color:C.dim}}>{k.n} iş · <b style={{color:C.text}}>%{k.yuzde}</b> anında</span></div><div aria-hidden="true" style={{height:8,borderRadius:4,background:C.accentD,marginTop:4,overflow:"hidden"}}><div style={{height:"100%",width:`${Math.min(100,k.yuzde||0)}%`,background:C.accent,borderRadius:4}}/></div>
+      <div style={{fontSize:12,color:C.dim,marginTop:4}}>{[k.atanan?`geç alınan ${k.gec}/${k.atanan}`:"",k.uzun?`açık unutulan ${k.uzun}`:"",k.toplu?`toplu ${k.toplu}`:"",k.firsat?`boştayken kendi aldığı ${k.gonullu}/${k.firsat}`:""].filter(Boolean).join(" · ")}{k.dm===false?<span style={{color:C.orange,fontWeight:600}}> · Telegram'ı kapalı, hatırlatma gitmez</span>:null}</div></div>))}</div>
+    {v.kisiler.length>4&&<button style={{...S.btn(C.bg,C.text)}} onClick={()=>setAc(a=>!a)}>{ac?"Kısalt":`${v.kisiler.length-4} kişi daha`}</button>}
+    <div style={{fontSize:12,color:C.dim,marginTop:10,lineHeight:1.5}}>Anında: işe giderken Aldım'a, bitince Bitti'ye basılmış. Geç alınan: atamadan 10 dakikadan sonra kabul edilen.{v.acik?"":" Hatırlatma mesajları şu an kapalı."}</div></div>);
+}
+
 // ═══ Özet ekranındaki küçük kart (yalnız yetkilide görünür) ═══
 export function YukKarti({T,tik,onAc}){
   const{C,S,supabase,bina}=T,[a,setA]=useState(null);
@@ -160,6 +173,7 @@ export default function Yuk({T,tik,onGeri}){
           {j.id&&j.bit&&j.kay!=="kayit"&&(sureIs===j.id?<div role="group" aria-label={`#${j.no} süresi`} style={{display:"flex",flexWrap:"wrap",gap:6,marginTop:8}}>{SURELER.map(([d,a])=><button key={d} disabled={sureYz} onClick={()=>sureKaydet(j,d)} style={{minHeight:40,padding:"8px 12px",borderRadius:20,border:`1px solid ${C.border}`,background:C.card,color:C.text,fontSize:13,fontFamily:"inherit",cursor:"pointer",opacity:sureYz?0.5:1}}>{a}</button>)}</div>
             :<button onClick={()=>setSureIs(j.id)} style={{minHeight:40,border:"none",background:"none",color:C.accent,fontSize:13,fontWeight:700,padding:"6px 0",fontFamily:"inherit",cursor:"pointer"}}>⏱ Süreyi yaz</button>)}</div>))}</div>
     </>}
+    <KayitDuzeni T={T}/>
     <div style={kart}>{bas("Dönem")}<div role="tablist" style={{display:"flex",gap:6,marginBottom:12}}>{[["hafta","2 hafta"],["ay","Ay"],["proje","Baştan beri"]].map(([k,a])=><button key={k} role="tab" aria-selected={tur===k} onClick={()=>setTur(k)} style={{flex:1,minHeight:40,borderRadius:10,border:`1px solid ${tur===k?C.accent:C.border}`,background:tur===k?C.accentD:C.card,color:tur===k?C.accent:C.dim,fontSize:13,fontWeight:700,fontFamily:"inherit",cursor:"pointer"}}>{a}</button>)}</div>
       {o.gun>0?<><div style={{fontSize:15,fontWeight:600,lineHeight:1.45,marginBottom:10}}>{o.gun} iş gününde ortalama {virgul(o.kisiOrt)} kişi vardı. Günde {virgul(o.isOrt)} iş yapıldı, doluluk %{o.yuk}.{o.yeten?` İşlere ${o.yeten} kişi yeterdi.`:""}</div>
         <DonemGrafik C={C} gunler={don?.gunler||[]} onGun={g=>{setGun(g);try{window.scrollTo({top:0});document.querySelector("[data-yuk-ust]")?.scrollIntoView();}catch(e){}}}/>

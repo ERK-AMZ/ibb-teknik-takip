@@ -4,12 +4,13 @@ import Aylik, { IsDuzelt, isSatiri } from './Aylik.jsx';
 import Bakim, { CihazFormlari, PlanDuzenle, bakimGunu } from './Bakim.jsx';
 import Yuk, { YukKarti } from './Yuk.jsx';
 import Arsiv from './Arsiv.jsx';
+import Kontrol, { KontrolKarti } from './Kontrol.jsx';
 
 // Safe array extractor - handles {data:[...]} objects AND raw arrays
 const toArr=(v)=>{if(Array.isArray(v))return v;if(v&&typeof v==='object'&&Array.isArray(v.data))return v.data;return[];};
 // === Önbellek (stale-while-revalidate): açılışta anında veri, arkada tazeleme ===
 const CACHE_KEY='ibb_cache_v1';
-const APP_VERSION='5.48';
+const APP_VERSION='5.49';
 // v5.46: kapanış açıklaması anlamlı mı — sunucudaki tg_not_gecerli ile aynı kural ("yapıldı", "tamam" gibi boş sözler sayılmaz)
 // v5.48: kayıtlı süre güvenilir mi? Al-bitir art arda, çok uzun ya da toplu kapanışta süre sorulur (sunucudaki is_suresi ile aynı fikir)
 const sureSorulur=(j,isler,ben)=>{if(!j.claimed_at)return true;const g=(Date.now()-new Date(j.claimed_at).getTime())/60000-(Number(j.bekle_dk)||0);if(g<5||g>240)return true;return isler.some(x=>x.id!==j.id&&x.status==="done"&&(x.claimed_by||x.completed_by)===(j.claimed_by||ben)&&x.completed_at&&Date.now()-new Date(x.completed_at).getTime()<150000);};
@@ -2110,6 +2111,10 @@ function AppInner(){
     zorAc:is=>openZor(pendingJobs.find(x=>x.id===is.id)||{id:is.id,is_no:is.is_no,title:is.baslik,zorluk:is.z,is_tipi:null,puan_ozel:is.z===5?is.puan:null,zorluk_kaynak:is.neden?"ai":"oto",zorluk_neden:is.neden})};
   const yukTik=useMemo(()=>pendingJobs.map(j=>`${j.id}${j.status}${j.claimed_by||""}${j.bekle_bas?1:0}`).join("|"),[pendingJobs]); // iş durumu değişince iş yükü tazelenir
   useEffect(()=>{if(session&&canJobAct)fetchPushIds();},[session,canJobAct,fetchPushIds]);
+  // v5.49: "Günlük kontrol" bildirimine dokununca o sayfa açılır (uygulama kapalıyken adresten, açıkken servis çalışanından)
+  useEffect(()=>{if(!session||!profile)return;const git=x=>{if(x==="kontrol"&&canJobAct)setPage("kontrol");};
+    try{const q=new URLSearchParams(window.location.search),x=q.get("sayfa");if(x){q.delete("sayfa");window.history.replaceState(window.history.state,"",window.location.pathname+(q.toString()?"?"+q:"")+window.location.hash);git(x);}}catch(e){}
+    const f=e=>git(e.data?.sayfa);try{navigator.serviceWorker?.addEventListener("message",f);}catch(e){}return()=>{try{navigator.serviceWorker?.removeEventListener("message",f);}catch(e){}};},[session,profile,canJobAct]);
   // v5.40: Telegram
   const fetchTg=useCallback(async()=>{try{const{data,error}=await supabase.rpc('tg_durum',{p_bina:selBuilding||null});if(!error&&data&&data.ok)setTgDurum(data);}catch(e){}},[selBuilding]);
   useEffect(()=>{if(!session)return;fetchTg();
@@ -3927,6 +3932,7 @@ function AppInner(){
           </div>
         </div>);})()}
       {canJobAct&&<YukKarti T={aylikT} tik={yukTik} onAc={()=>setPage("yuk")}/>}
+      {canJobAct&&<KontrolKarti T={aylikT} onAc={()=>setPage("kontrol")}/>}
       {canJobAct&&<button onClick={()=>setPage("aylik")} style={{...S.crd,display:"flex",justifyContent:"space-between",alignItems:"center",gap:10,width:"100%",textAlign:"left",fontFamily:"inherit",color:C.text,marginBottom:12,WebkitAppearance:"none"}}>
         <span><span style={{display:"block",fontSize:15,fontWeight:700}}>Aylık işler ve sunum</span><span style={{display:"block",fontSize:13,color:C.dim,marginTop:3}}>Eksik fotoğraf ve yazıları tamamla, yapılmış iş ekle, sunumu indir</span></span>
         <span aria-hidden="true" style={{color:C.accent}}><Ico n="chev" s={20}/></span></button>}
@@ -5349,7 +5355,7 @@ function AppInner(){
   }
   const otWarnBox=(o,mb=8)=>{const w=otWarn(o);if(!w.length)return null;return(<div style={{background:C.redD,border:`1px solid ${C.red}33`,borderRadius:10,padding:"8px 10px",marginBottom:mb}}><div style={{fontSize:12,fontWeight:700,color:C.red}}>Kontrol et: {w.join(" · ")}</div></div>);};
   const navItems=isAmir?[{k:"faults",i:"🔧",l:"Arızalar"}]:isAdmin?[{k:"dashboard",i:"📊",l:"Özet"},{k:"faults",i:"🔧",l:"İşler"},{k:"depo",i:"📦",l:"Depo"},{k:"calendar",i:"📅",l:"Takvim"},{k:"approvals",i:"✅",l:"Onaylar"},{k:"admin",i:"⚙️",l:"Yönetim"}]:(isChef||isViewer)?[{k:"dashboard",i:"📊",l:"Özet"},{k:"faults",i:"🔧",l:"İşler"},{k:"depo",i:"📦",l:"Depo"},{k:"calendar",i:"📅",l:"Takvim"},{k:"approvals",i:isViewer?"👁":"✅",l:isViewer?"Takip":"Onaylar"}]:[{k:"dashboard",i:"📊",l:"Özet"},{k:"faults",i:"🔧",l:"İşler"},{k:"depo",i:"📦",l:"Depo"},{k:"calendar",i:"📅",l:"Takvim"}];
-  const a2=(pg,k)=>pg===k||(k==="dashboard"&&["person","aylik","yuk","arsiv"].includes(pg))||(k==="admin"&&(pg==="otpay"||pg==="otadj"));
+  const a2=(pg,k)=>pg===k||(k==="dashboard"&&["person","aylik","yuk","arsiv","kontrol"].includes(pg))||(k==="admin"&&(pg==="otpay"||pg==="otadj"));
   const roleLabel=isAdmin?"Yönetici":isChef?"Şef":isViewer?"İzleyici":isAmir?"Amir":"Personel";
   const renderMe=()=>{
     if(!showMe)return null;
@@ -5414,6 +5420,7 @@ function AppInner(){
         {page==="otpay"&&renderOtPay()}
         {page==="otadj"&&renderAdj()}
         {page==="yuk"&&canJobAct&&<Yuk T={aylikT} tik={yukTik} onGeri={()=>setPage(anaSayfa)}/>}
+        {page==="kontrol"&&canJobAct&&<Kontrol T={aylikT} onGeri={()=>setPage(anaSayfa)}/>}
         {page==="aylik"&&canJobAct&&<Aylik T={aylikT} kisiler={bProfiles} tik={zorTik} onGeri={()=>setPage(anaSayfa)} onDegisti={fetchPendingJobs} onArsiv={()=>setPage("arsiv")}/>}
         {page==="arsiv"&&canJobAct&&<Arsiv T={aylikT} onGeri={()=>setPage("aylik")}/>}
       </div>

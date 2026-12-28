@@ -14,7 +14,8 @@ self.addEventListener('push', (e) => {
 self.addEventListener('notificationclick', (e) => {
   e.notification.close();
   e.waitUntil(clients.matchAll({ type: 'window', includeUncontrolled: true }).then((cs) => {
-    for (const c of cs) { if ('focus' in c) return c.focus(); }
-    return clients.openWindow(e.notification.data?.url || '/');
+    const url = e.notification.data?.url || '/', m = /[?&]sayfa=(\w+)/.exec(url);
+    for (const c of cs) { if ('focus' in c) { if (m) c.postMessage({ sayfa: m[1] }); return c.focus(); } }
+    return clients.openWindow(url);
   }));
 });

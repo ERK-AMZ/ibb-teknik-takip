@@ -13,7 +13,7 @@ function aralik(k,n=new Date()){const y=n.getFullYear(),a=n.getMonth();
   if(k==="gecen")return[gs(new Date(y,a-1,1)),gs(new Date(y,a,0))];if(k==="hafta")return[gs(new Date(y,a,n.getDate()-6)),gs(n)];if(k==="tum")return["2026-01-01",gs(n)];return[gs(new Date(y,a,1)),gs(n)];}
 const hataMetni=e=>/failed to fetch|networkerror|load failed/i.test(e?.message||"")?"İnternet yok. Bağlantı gelince tekrar dene.":(e?.message||"Açılamadı");
 
-function Buyuk({T,oge,ilk,onKapat}){
+export function Buyuk({T,oge,ilk,onKapat}){
   const{C}=T,[i,setI]=useState(ilk),n=oge.fotolar.length,dok=useRef(null),kutu=useRef(null);
   const git=y=>setI(x=>Math.max(0,Math.min(n-1,x+y)));
   useEffect(()=>{kutu.current?.focus();const h=e=>{if(e.key==="Escape")onKapat();if(e.key==="ArrowRight")git(1);if(e.key==="ArrowLeft")git(-1);};window.addEventListener("keydown",h);return()=>window.removeEventListener("keydown",h);},[]);
