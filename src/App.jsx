@@ -12,7 +12,7 @@ import { bosluklar, boslukYazi } from './nobet.js';
 const toArr=(v)=>{if(Array.isArray(v))return v;if(v&&typeof v==='object'&&Array.isArray(v.data))return v.data;return[];};
 // === Önbellek (stale-while-revalidate): açılışta anında veri, arkada tazeleme ===
 const CACHE_KEY='ibb_cache_v1';
-const APP_VERSION='5.51';
+const APP_VERSION='5.52';
 // v5.46: kapanış açıklaması anlamlı mı — sunucudaki tg_not_gecerli ile aynı kural ("yapıldı", "tamam" gibi boş sözler sayılmaz)
 // v5.48: kayıtlı süre güvenilir mi? Al-bitir art arda, çok uzun ya da toplu kapanışta süre sorulur (sunucudaki is_suresi ile aynı fikir)
 const sureSorulur=(j,isler,ben)=>{if(!j.claimed_at)return true;const g=(Date.now()-new Date(j.claimed_at).getTime())/60000-(Number(j.bekle_dk)||0);if(g<5||g>240)return true;return isler.some(x=>x.id!==j.id&&x.status==="done"&&(x.claimed_by||x.completed_by)===(j.claimed_by||ben)&&x.completed_at&&Date.now()-new Date(x.completed_at).getTime()<150000);};
@@ -1306,7 +1306,10 @@ function AppInner(){
     kapKuralYukle();
     (async()=>{try{const{data}=await supabase.rpc("app_kapanis_onerileri",{p_job:j.id});
       const sec={};(data?.secili||[]).forEach(x=>{sec[x.id]=x.sarf?{sarf:true}:{adet:Math.max(1,Number(x.adet)||1)};});
-      setModDone(m=>m&&m.j.id===j.id?{...m,oneri:data?.ok?(data.oneriler||[]):[],secim:Object.keys(m.secim||{}).length?m.secim:sec}:m);
+      // v5.52: Telegram grubunda bu işe atılan fotoğraflar ve ustanın yazısı hazır gelir; kapatan yeniden yüklemez
+      const gf=(Array.isArray(data?.fotolar)?data.fotolar:[]).filter(x=>x&&/^https:\/\//.test(x.url||"")).map((x,i)=>({id:"g"+i,durum:"tamam",url:x.url,onizleme:x.url,grup:x.kim||"grup"}));
+      const yazi=typeof data?.yazi==="string"?data.yazi.trim():"";
+      setModDone(m=>m&&m.j.id===j.id?{...m,oneri:data?.ok?(data.oneriler||[]):[],secim:Object.keys(m.secim||{}).length?m.secim:sec,fotolar:[...gf,...m.fotolar].slice(0,8),grupYazi:yazi,note:m.note||yazi}:m);
     }catch(e){setModDone(m=>m&&m.j.id===j.id?{...m,oneri:[]}:m);}})();
   }
   // v5.45: fotoğraflar seçilir seçilmez arka planda yüklenir; kapat'a basınca beklenmez
@@ -1716,7 +1719,8 @@ function AppInner(){
   useEffect(()=>{if(!profile){setPushReady(false);setPushChecked(false);setPushOther(false);setShowMe(false);}},[profile]);
   // Bildirim aboneliğini sunucuyla eşitle. Kişi başına tek kayıt var (UNIQUE personnel_id).
   // - Kayıt bu cihazın uç noktasıysa: hazır.
-  // - Kayıt başka cihazdaysa: şerit "bu telefona gelmiyor" der, dokununca bu cihaza alınır.
+  // - Kayıt başka cihazdaysa ve bu cihazın da kendi aboneliği varsa: şerit "bu telefona gelmiyor" der, dokununca bu cihaza alınır.
+  // - Bu cihazda abonelik hiç yoksa ve izin verilmişse: sessizce yeniden abone olunur.
   // - Kayıt yoksa (push servisi "Gone" dönünce sunucu siliyor) ve izin verilmişse: sessizce yeniden abone olunur.
   useEffect(()=>{
     const pid=profile?.id;if(!pid)return;
@@ -1734,7 +1738,8 @@ function AppInner(){
         if(!live)return;
         if(data){
           const mine=!!local&&local.endpoint===(data.subscription?.endpoint||"");
-          setPushReady(mine);setPushOther(!mine);return;
+          // v5.52: bu telefonda abonelik kaybolmuş ama izin duruyor (eski "Güncelle" düğmesi siliyordu) → aşağıda sessizce geri gelir
+          if(mine||local||!granted||!reg){setPushReady(mine);setPushOther(!mine);return;}
         }
         setPushOther(false);
         if(!granted||!reg){setPushReady(false);return;}
@@ -1762,7 +1767,8 @@ function AppInner(){
   },[]);
   async function forceUpdate(){
     try{
-      if("serviceWorker" in navigator){const rs=await navigator.serviceWorker.getRegistrations();await Promise.all(rs.map(r=>r.unregister()));}
+      // v5.52: kayıt SİLİNMEZ, yalnız güncellenir. Silinince telefonun bildirim aboneliği ölüyordu (her "Güncelle"den sonra bildirim kesiliyordu)
+      if("serviceWorker" in navigator){const rs=await navigator.serviceWorker.getRegistrations();await Promise.race([Promise.all(rs.map(r=>r.update().catch(()=>{}))),new Promise(z=>setTimeout(z,2500))]);}
       if(window.caches){const ks=await caches.keys();await Promise.all(ks.map(k=>caches.delete(k)));}
     }catch(e){}
     try{
@@ -5002,6 +5008,7 @@ function AppInner(){
           <button aria-label="Fotoğrafı kaldır" onClick={()=>setModDone(m=>m?{...m,fotolar:m.fotolar.filter(x=>x.id!==f.id)}:m)} style={{position:"absolute",top:2,right:2,width:24,height:24,borderRadius:12,border:"none",background:"rgba(16,24,40,0.6)",color:"#fff",fontSize:12,lineHeight:"24px",padding:0,cursor:"pointer"}}>✕</button>
         </div>))}
       </div>}
+      {md.fotolar.some(f=>f.grup)&&<div style={{fontSize:11,color:C.dim,marginBottom:8}}>Gruptan geldi: {[...new Set(md.fotolar.filter(f=>f.grup).map(f=>f.grup))].join(", ")} · Yanlış olanı ✕ ile çıkar.</div>}
       {md.fotolar.some(f=>f.durum==="hata")&&<div style={{fontSize:11,color:C.red,marginBottom:8}}>⚠ Yüklenemeyen fotoğrafı ✕ ile kaldırıp tekrar çek.</div>}
       {tamam>0&&fotoEksik>0&&<div style={{fontSize:11,color:C.orange,marginBottom:8}}>📷 {fotoEksik} fotoğraf daha — aylık rapora işin iki fotoğrafı giriyor.</div>}
       <div style={{...S.lbl,marginTop:6}}>🔩 Malzeme kullandın mı? <span style={{fontWeight:400,color:C.muted}}>Dokunmazsan "malzeme yok" sayılır.</span></div>
@@ -5017,6 +5024,7 @@ function AppInner(){
       {Object.keys(sec).length>0&&<div style={{fontSize:11,color:C.dim,marginBottom:8}}>Parçalar kapanınca stoktan düşer (15 dk içinde Telegram'dan geri alınabilir). Sarf yalnız "kullanıldı" işaretlenir; stok aylık sayımla düzelir.</div>}
       <div style={S.lbl}>{notSart?"✍️ Ne yapıldı?":"Not"} <span style={{fontWeight:400,color:C.muted}}>({notSart?"zorunlu · rapora girer":"isteğe bağlı"})</span></div>
       <textarea style={{...S.inp,minHeight:56}} placeholder="Örn: Sifon contası değiştirildi, kaçak kesildi" value={md.note} onChange={e=>{const v=e.target.value;setModDone(m=>m?{...m,note:v}:m);}}/>
+      {md.grupYazi&&md.note===md.grupYazi&&<div style={{fontSize:11,color:C.dim,margin:"-4px 0 8px"}}>Ustanın gruba yazdığı. Gerekirse düzelt.</div>}
       {md.sureSor&&<div role="group" aria-label="Kaç dakika sürdü?" style={{marginBottom:10}}><div style={S.lbl}>⏱ Kaç dakika sürdü? <span style={{fontWeight:400,color:C.muted}}>(yalnız çalışılan süre)</span></div>
         <div style={{display:"flex",flexWrap:"wrap",gap:6}}>{SURE_CIP.map(([d,a])=>{const on=md.sure===d;return <button key={d} aria-pressed={on} onClick={()=>setModDone(m=>m?{...m,sure:on?null:d}:m)} style={{minHeight:40,padding:"8px 12px",borderRadius:20,border:`1px solid ${on?C.accent:C.border}`,background:on?C.accentD:C.card,color:on?C.accent:C.text,fontSize:13,fontWeight:on?700:500,cursor:"pointer",fontFamily:"inherit",WebkitAppearance:"none"}}>{a}</button>;})}</div></div>}
       <button style={{...S.btn(hazir?C.green:C.border,hazir?"#fff":C.muted)}} disabled={submitting||yuk||(tamam===0&&!fotosuzOk)} onClick={submitDone}>{submitting?"Kaydediliyor…":yuk?"📷 Fotoğraf yükleniyor…":fotosuzAcik&&md.fotosuz!==null?"✅ Fotoğrafsız kapat":tamam===0?"📷 Önce fotoğraf çek":fotoEksik>0?`📷 ${fotoEksik} fotoğraf daha çek`:!notOk?"✍️ Ne yapıldığını yaz":"✅ İşi kapat"}</button>
